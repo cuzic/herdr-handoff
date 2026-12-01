@@ -22,6 +22,7 @@
 #   HERDR_HANDOFF_AUTO_PROMPT  prompt sent in auto mode; "{file}" is replaced with the path
 #   HERDR_HANDOFF_MAX_WAIT     seconds to wait for the reply to end before giving up (14400)
 #   HERDR_HANDOFF_SETTLE       seconds to wait after the note is loaded before the auto prompt (0.5)
+#   HERDR_HANDOFF_HC_TIMEOUT   seconds allowed for each hc call made from a hook or `start` (6)
 set -uo pipefail
 
 DIR="${HERDR_HANDOFF_DIR:-$HOME/handoffs}"
@@ -32,16 +33,86 @@ DEFAULT_AUTO_PROMPT='引継書 {file} の内容はコンテキストに読み込
 die() { echo "hc-handoff: $*" >&2; exit 1; }
 log() { mkdir -p "$DIR"; printf '%s [%s] %s\n' "$(date '+%F %T')" "${LOGTAG:-?}" "$*" >>"$LOG"; }
 
-# The hc terminal this process runs in. Some agents (Muse Code) strip HC_TERMINAL_ID from
-# the hook environment, so fall back to the nearest ancestor that has it (Linux /proc).
+# hc as an outside controller, bounded so a slow hc cannot stall a hook.
+hcq() { timeout "${HERDR_HANDOFF_HC_TIMEOUT:-6}" env -u HC_TERMINAL_ID -u HC_SCOPE hc "$@" 2>/dev/null; }
+
+# Is $1 inside (or equal to) directory $2?
+under() { [[ $1 == "$2" || $1 == "$2"/* ]]; }
+
+# The hc terminal this process runs in; $1 = the agent's working directory, further
+# arguments = when given, only these terminals qualify (the hooks pass the armed ones).
+#
+# An HC_TERMINAL_ID (from the environment or, since Muse Code strips it from hooks, from the
+# nearest ancestors) is trusted when that terminal's process is one of our ancestors, or when
+# hc cannot tell. It is rejected when hc says the terminal is gone or not ours: Codex runs
+# commands and hooks in a shared app-server daemon whose environment names whichever
+# terminal first started it. Then the terminal is looked up by directory instead.
 hc_terminal() {
-  if [[ -n "${HC_TERMINAL_ID:-}" ]]; then printf '%s' "$HC_TERMINAL_ID"; return; fi
-  local pid=$PPID v n=0
-  while [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 && n++ < 20 )); do
-    v=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^HC_TERMINAL_ID=//p' | head -n1)
-    [[ -n $v ]] && { printf '%s' "$v"; return; }
+  local dir=$1; shift
+  local cands=() pid=$PPID v n=0 c unknown=""
+  [[ -n "${HC_TERMINAL_ID:-}" ]] && cands+=("$HC_TERMINAL_ID")
+  while [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 && n++ < 40 )); do
+    v=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | sed -n 's/^HC_TERMINAL_ID=//p' | head -n1)
+    if [[ -n $v ]] && ! printf '%s\n' ${cands[@]+"${cands[@]}"} | grep -qxF -- "$v"; then cands+=("$v"); fi
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
   done
+  if ! command -v hc >/dev/null || ! command -v jq >/dev/null; then
+    (( ${#cands[@]} )) && printf '%s' "${cands[0]}"
+    return
+  fi
+  for c in ${cands[@]+"${cands[@]}"}; do
+    owns_terminal "$c"
+    case $? in
+      0) printf '%s' "$c"; return ;;
+      2) [[ -n $unknown ]] || unknown=$c ;;
+    esac
+  done
+  [[ -n $unknown ]] && { printf '%s' "$unknown"; return; }
+  terminal_by_cwd "$dir" "$@"
+}
+
+# 0: terminal $1's process (or its foreground process) is an ancestor of this one.
+# 1: it is not (or hc says the terminal does not exist). 2: cannot tell (hc failed or timed
+# out, or its processes are not visible here, e.g. inside a PID namespace sandbox).
+owns_terminal() {
+  local j rc p pid n seen=0
+  j=$(hcq get "$1" --json); rc=$?
+  (( rc == 3 )) && return 1
+  (( rc == 0 )) || return 2
+  for p in $(jq -r '.pid, .foreground.pid | select(. != null)' <<<"$j" 2>/dev/null); do
+    [[ -d /proc/$p ]] && seen=1
+    pid=$$ n=0
+    while [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 && n++ < 40 )); do
+      [[ $pid == "$p" ]] && return 0
+      pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    done
+  done
+  (( seen )) && return 1
+  return 2
+}
+
+# This agent's live terminal for directory $1 (the terminal was started there or, failing
+# that, in the nearest parent directory). With further arguments, the only one of those terminals; otherwise the only one
+# in an active turn (every caller runs inside a turn), so an idle session is never picked.
+terminal_by_cwd() {
+  local dir=$1; shift
+  local app a c st d best=-1 hits=()
+  app=$(hook_app)
+  while IFS=$'\t' read -r a c st; do
+    [[ -n $a ]] || continue
+    d=$(cd "$c" 2>/dev/null && pwd -P) || continue
+    under "$dir" "$d" || continue
+    if (( $# )); then
+      printf '%s\n' "$@" | grep -qxF -- "$a" || continue
+    else
+      [[ $st == working || $st == blocked ]] || continue
+    fi
+    # The terminal started deepest (closest to $dir) wins; a tie is ambiguous.
+    if (( ${#d} > best )); then best=${#d}; hits=("$a")
+    elif (( ${#d} == best )); then hits+=("$a"); fi
+  done < <(hcq ls --json | jq -r --arg app "$app" \
+             '.terminals[]? | select(.state == "live" and ($app == "" or .agent == $app)) | [.address, .cwd, .status] | @tsv')
+  (( ${#hits[@]} == 1 )) && printf '%s' "${hits[0]}"
 }
 
 # Which agent runs this hook (hc's app names), from where the plugin was installed.
@@ -52,11 +123,35 @@ hook_app() {
   fi
 }
 
-# One slot per terminal (or per directory outside herdr-core).
+# One slot per terminal (or per directory outside herdr-core): slot_key <terminal> <dir>.
 slot_key() {
-  local t; t=$(hc_terminal)
-  if [[ -n $t ]]; then printf 'hc-%s' "$t"
-  else printf 'dir-%s' "$(printf '%s' "$PWD" | cksum | cut -d' ' -f1)"; fi
+  if [[ -n $1 ]]; then printf 'hc-%s' "$1"
+  else printf 'dir-%s' "$(printf '%s' "$2" | cksum | cut -d' ' -f1)"; fi
+}
+
+# The slot a hook acts on; $1 = the hook's JSON input. Prints nothing when no handoff is
+# armed for this directory, which is the common case and costs no hc call.
+hook_slot() {
+  local cwd p d key armed=() terms=() t
+  cwd=$(jq -r '.cwd // empty' 2>/dev/null <<<"$1")
+  [[ -n $cwd ]] || cwd=$PWD
+  cwd=$(cd "$cwd" 2>/dev/null && pwd -P) || cwd=$PWD
+  for p in "$STATE"/*.pending; do
+    [[ -f $p ]] || continue
+    d=$(sed -n 5p "$p")
+    # Arms are tagged with the directory `start` ran in; untagged ones (older versions) match.
+    if [[ -z $d ]] || under "$cwd" "$d" || under "$d" "$cwd"; then
+      key=$(basename "$p" .pending); armed+=("$key")
+      [[ $key == hc-* ]] && terms+=("${key#hc-}")
+    fi
+  done
+  (( ${#armed[@]} )) || return 0
+  if (( ${#terms[@]} )); then
+    t=$(hc_terminal "$cwd" "${terms[@]}")
+    [[ -n $t && -f "$STATE/hc-$t.pending" ]] && { printf 'hc-%s' "$t"; return; }
+  fi
+  key=$(slot_key "" "$cwd")
+  [[ -f "$STATE/$key.pending" ]] && printf '%s' "$key"
 }
 
 cmd_path() {
@@ -82,7 +177,7 @@ cmd_start() {
   grep -q '^[[:space:]]*# ' "$f" || die "handoff file has no '# ' heading: $f"
   f=$(realpath "$f")
   mkdir -p "$STATE" || die "cannot create $STATE"
-  local t key; t=$(hc_terminal); key=$(slot_key)
+  local dir t key; dir=$(pwd -P); t=$(hc_terminal "$dir"); key=$(slot_key "$t" "$dir")
 
   # A driver still waiting from an earlier handoff in this terminal would act on its own
   # (older) note: stop it before arming the new one.
@@ -94,7 +189,7 @@ cmd_start() {
   fi
 
   # Arm the SessionStart hook. Works even without hc (manual /clear).
-  printf '%s\n%s\n%s\n%s\n' "$mode" "$f" 120 "" >"$STATE/$key.pending"
+  printf '%s\n%s\n%s\n%s\n%s\n' "$mode" "$f" 120 "" "$dir" >"$STATE/$key.pending"
   rm -f "$STATE/$key.loaded" "$STATE/$key.stopped"
 
   if [[ -z $t ]] || ! command -v hc >/dev/null || ! command -v jq >/dev/null; then
@@ -122,7 +217,8 @@ cmd_run() {
   ours() { [[ $(sed -n 2p "$STATE/$key.pending" 2>/dev/null) == "$F" ]]; }
   disarm() { ours && rm -f "$STATE/$key.pending"; }
   # arm <expiry-minutes>: (re-)write the slot the SessionStart hook consumes.
-  arm() { printf '%s\n%s\n%s\n%s\n' "$mode" "$F" "$1" "$app" >"$STATE/$key.pending"; }
+  local D; D=$(sed -n 5p "$STATE/$key.pending" 2>/dev/null)
+  arm() { printf '%s\n%s\n%s\n%s\n%s\n' "$mode" "$F" "$1" "$app" "$D" >"$STATE/$key.pending"; }
 
   # Claude Code runs the SessionStart hook on /clear itself. Codex and Muse Code run it
   # lazily, when the first prompt of the new session is submitted. Unknown: assume lazy,
@@ -212,7 +308,9 @@ cmd_run() {
     sleep "${HERDR_HANDOFF_SETTLE:-0.5}"
   fi
 
+  # The agent may still report the /clear (or a hook) as working for a moment.
   s=$(status)
+  for i in $(seq 1 150); do [[ $s == working ]] || break; sleep 0.2; s=$(status); done
   case "$s" in idle|done) ;; *) log "status=$s after /clear; auto prompt not sent"; disarm; exit 1 ;; esac
   local prompt="${HERDR_HANDOFF_AUTO_PROMPT:-$DEFAULT_AUTO_PROMPT}"
   hc send "$T" "${prompt//\{file\}/$F}" >/dev/null 2>&1 || { log "send auto prompt failed"; exit 1; }
@@ -226,16 +324,17 @@ cmd_run() {
 
 # Stop hook: the main reply has ended. Signal the driver if a reload is armed here.
 cmd_stop() {
-  cat >/dev/null
-  local key; key=$(slot_key)
-  [[ -f "$STATE/$key.pending" ]] && touch "$STATE/$key.stopped"
+  local input key; input=$(cat)
+  key=$(hook_slot "$input")
+  [[ -n $key && -f "$STATE/$key.pending" ]] && touch "$STATE/$key.stopped"
   exit 0
 }
 
 # SessionStart hook (matcher "clear"). Reads the hook JSON on stdin; prints hook JSON.
 cmd_session_start() {
-  cat >/dev/null  # hook input is not needed; the slot comes from the environment
-  local key; key=$(slot_key)
+  local input key; input=$(cat)
+  key=$(hook_slot "$input")
+  [[ -n $key ]] || exit 0
   LOGTAG=$key
   local p="$STATE/$key.pending"
   [[ -f "$p" ]] || exit 0

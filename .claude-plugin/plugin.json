@@ -1,6 +1,6 @@
 {
   "name": "herdr-handoff",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "/handoff: write a handoff note, /clear, and reload it. /handoff-auto: also pick a goal from it and run autonomously. For Claude Code, Codex and Muse Code in herdr-core (hc) terminals.",
   "author": {
     "name": "cuzic"

@@ -84,16 +84,29 @@ and the note is loaded (for auto, then tell it to go).
 An armed reload expires after 2 hours (24 hours for load mode in Codex / Muse Code), and is
 consumed by the first session start after `/clear`.
 
+## How it finds the terminal
+
+`start` and both hooks must agree on the hc terminal. `HC_TERMINAL_ID` alone is not
+reliable: Muse Code does not pass it to hooks (it is read from parent processes through
+`/proc`, so Muse Code needs Linux), and Codex runs commands and hooks in a shared
+app-server daemon whose environment names whichever terminal first started it. So an ID is
+used only when that terminal's process is one of the script's parent processes (or hc
+cannot tell). Otherwise the script asks `hc ls` for this agent's terminal started in this
+directory (or the nearest parent directory): for `start`, the only one in an active turn;
+for the hooks, the only one with a handoff armed. If that is ambiguous, `start` prints
+`armed (no hc)` instead of touching another terminal.
+
+The hooks call hc only when a handoff is armed for their directory, so other turns are not
+slowed down. Each hc call made by a hook or by `start` is limited to `HERDR_HANDOFF_HC_TIMEOUT`
+seconds (default 6).
+
 ## How it decides "the turn has ended"
 
 A `Stop` hook marks the end of the main reply. In Claude Code, background agents and shells
 keep the terminal `working` after that, but they survive `/clear`, so the driver does not
 wait for them; the note records them so the next conversation can pick them up. Codex and
 Muse Code refuse `/clear` while a turn is active, so there the driver also waits for
-`idle`/`done`. Muse Code does not pass `HC_TERMINAL_ID` to hooks; the hook finds it in the
-environment of its parent processes through `/proc`, so with Muse Code this works on Linux
-only. If the hook did not
-run, the fallback is `hc get <t> --json` → `.status.state`: `idle`/`done` that stays the
+`idle`/`done`. If the hook did not run, the fallback is `hc get <t> --json` → `.status.state`: `idle`/`done` that stays the
 same for 2 s proceeds. `blocked` (after the first 15 s, which may still show the approval
 of the skill's own command), `error` or a missing terminal aborts without `/clear`.
 One driver per terminal (`flock`): a new handoff stops a driver still waiting from an
