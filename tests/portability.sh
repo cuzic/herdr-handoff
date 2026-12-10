@@ -7,8 +7,11 @@
 # Each mode runs with a PATH that holds only the commands listed below, so the ones a mode
 # leaves out are really not found:
 #   native      flock, setsid, timeout, realpath as the host has them (skipped without them)
-#   bare        none of those, and no /proc (what stock macOS looks like)
+#   bare        none of those, and no /proc
 #   bare-nohup  bare, and no perl either
+# The bare modes only hide commands and /proc, as stock macOS lacks them. ps, find, sed and
+# bash stay the host's, so BSD and bash 3.2 behaviour is tested only by running this on a Mac
+# (CI does, on macos-latest).
 set -uo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/scripts/hc-handoff.sh"

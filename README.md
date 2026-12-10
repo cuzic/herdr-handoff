@@ -128,7 +128,8 @@ tests/portability.sh   # lock, replace, detach, timeout, with and without flock/
 ```
 
 It uses a fake `hc` and runs the script with `/bin/bash` (`BASH_UNDER_TEST` overrides); it
-takes a few minutes and needs `jq`.
+takes a few minutes and needs `jq`. On Linux it only imitates the commands macOS lacks; CI
+also runs it on macOS.
 
 ## License
 
