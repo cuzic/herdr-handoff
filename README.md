@@ -60,6 +60,9 @@ there, install it (`brew install jq`).
 `mkdir` plus a pid file, detaches with the system `perl` (else `nohup` in its own process
 group), and bounds `hc` calls itself (`gtimeout` if there is one).
 
+On macOS this is tested in CI with a fake `hc` only. Running it from a real agent in a real
+`hc` terminal on a Mac is not verified yet; the log is `~/handoffs/.hc-handoff.log`.
+
 ## Use
 
 ```text
@@ -128,7 +131,7 @@ tests/portability.sh   # lock, replace, detach, timeout, with and without flock/
 ```
 
 It uses a fake `hc` and runs the script with `/bin/bash` (`BASH_UNDER_TEST` overrides); it
-takes a few minutes and needs `jq`. On Linux it only imitates the commands macOS lacks; CI
+takes about a minute and needs `jq`. On Linux it only imitates the commands macOS lacks; CI
 also runs it on macOS.
 
 ## License

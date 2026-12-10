@@ -139,7 +139,7 @@ detach() {
 # Absolute path of the existing file $1.
 abspath() {
   if have realpath; then realpath "$1"; return; fi
-  local d; d=$(cd "$(dirname "$1")" && pwd -P) || return 1
+  local d; d=$(CDPATH= cd "$(dirname "$1")" && pwd -P) || return 1
   printf '%s/%s\n' "$d" "$(basename "$1")"
 }
 

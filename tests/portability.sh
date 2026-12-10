@@ -57,6 +57,8 @@ make_path() {  # make_path <dir> <command...>
   mkdir -p "$d"
   for c in "$@"; do
     p=$(PATH=$ORIG_PATH type -P "$c") || continue
+    # The perl macOS ships, not one installed over it.
+    [[ $c == perl && -x /usr/bin/perl ]] && p=/usr/bin/perl
     ln -s "$p" "$d/$c"
   done
   ln -s "$BASH_UT" "$d/bash"
