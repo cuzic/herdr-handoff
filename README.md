@@ -52,8 +52,16 @@ muse plugins approve herdr-handoff
 # after pulling changes: muse plugins update herdr-handoff && muse plugins approve herdr-handoff
 ```
 
-Requirements: `hc` (herdr-core), `jq`, `flock`, `setsid` (util-linux). Linux / macOS
-with util-linux; Muse Code needs Linux (see below).
+Requirements: `hc` (herdr-core) and `jq`, on Linux or macOS. macOS needs nothing from
+util-linux or coreutils, and the script is written for its `/bin/bash` 3.2. If `jq` is not
+there, install it (`brew install jq`).
+
+`flock`, `setsid` and `timeout` are used when present. Without them the driver locks with
+`mkdir` plus a pid file, detaches with the system `perl` (else `nohup` in its own process
+group), and bounds `hc` calls itself (`gtimeout` if there is one).
+
+On macOS this is tested in CI with a fake `hc` only. Running it from a real agent in a real
+`hc` terminal on a Mac is not verified yet; the log is `~/handoffs/.hc-handoff.log`.
 
 ## Use
 
@@ -87,8 +95,8 @@ consumed by the first session start after `/clear`.
 ## How it finds the terminal
 
 `start` and both hooks must agree on the hc terminal. `HC_TERMINAL_ID` alone is not
-reliable: Muse Code does not pass it to hooks (it is read from parent processes through
-`/proc`, so Muse Code needs Linux), and Codex runs commands and hooks in a shared
+reliable: Muse Code does not pass it to hooks (it is read from parent processes, through
+`/proc` or, without it as on macOS, `ps eww`), and Codex runs commands and hooks in a shared
 app-server daemon whose environment names whichever terminal first started it. So an ID is
 used only when that terminal's process is one of the script's parent processes (or hc
 cannot tell). Otherwise the script asks `hc ls` for this agent's terminal started in this
@@ -109,12 +117,22 @@ Muse Code refuse `/clear` while a turn is active, so there the driver also waits
 `idle`/`done`. If the hook did not run, the fallback is `hc get <t> --json` → `.status.state`: `idle`/`done` that stays the
 same for 2 s proceeds. `blocked` (after the first 15 s, which may still show the approval
 of the skill's own command), `error` or a missing terminal aborts without `/clear`.
-One driver per terminal (`flock`): a new handoff stops a driver still waiting from an
+One driver per terminal (`flock`, or the `mkdir` lock): a new handoff stops a driver still waiting from an
 earlier one, and a driver whose note is no longer the armed one stops without `/clear`.
 In Claude Code, if the note has not been loaded 60 s after `/clear`, the driver stops
 without sending the auto prompt. In Codex / Muse Code the driver only checks, for 60 s after
 the auto prompt, that the note was loaded (load mode does not wait). The arm records which
 agent it is for; a session start in another agent in the same terminal drops it.
+
+## Test
+
+```sh
+tests/portability.sh   # lock, replace, detach, timeout, with and without flock/setsid/timeout
+```
+
+It uses a fake `hc` and runs the script with `/bin/bash` (`BASH_UNDER_TEST` overrides); it
+takes about a minute and needs `jq`. On Linux it only imitates the commands macOS lacks; CI
+also runs it on macOS.
 
 ## License
 

@@ -23,18 +23,142 @@
 #   HERDR_HANDOFF_MAX_WAIT     seconds to wait for the reply to end before giving up (14400)
 #   HERDR_HANDOFF_SETTLE       seconds to wait after the note is loaded before the auto prompt (0.5)
 #   HERDR_HANDOFF_HC_TIMEOUT   seconds allowed for each hc call made from a hook or `start` (6)
+#
+# Portability: must run with macOS's /bin/bash 3.2 and BSD userland. flock, setsid, timeout,
+# realpath and /proc are used when present and replaced when not.
 set -uo pipefail
 
 DIR="${HERDR_HANDOFF_DIR:-$HOME/handoffs}"
 STATE="$DIR/.state"
 LOG="$DIR/.hc-handoff.log"
+PROC="${HERDR_HANDOFF_PROC:-/proc}"   # overridden only by tests
 DEFAULT_AUTO_PROMPT='引継書 {file} の内容はコンテキストに読み込み済みです。まず実際のファイル・git・プロセスの状態を確認して引継書と食い違いがないか確かめ、引継書・ユーザーの制約・メモリを踏まえて最適と思われるゴールを自分で設定し、ゴールと完了条件を 3 行以内で宣言してから、確認待ちをせずに自律的に実行してください。不可逆な操作や外部への公開（push・マージ・投稿・削除など）は、引継書かメモリで許可されているもの以外は実行前に確認してください。'
 
 die() { echo "hc-handoff: $*" >&2; exit 1; }
 log() { mkdir -p "$DIR"; printf '%s [%s] %s\n' "$(date '+%F %T')" "${LOGTAG:-?}" "$*" >>"$LOG"; }
 
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# bounded <seconds> <command...>: like timeout(1), which macOS does not have.
+bounded() {
+  if have timeout; then timeout "$@"; return; fi
+  if have gtimeout; then gtimeout "$@"; return; fi
+  local s=$1 cmd dog rc; shift
+  "$@" &
+  cmd=$!
+  # The watchdog must not hold our stdout: a caller's $(...) would wait for it.
+  ( z=""; trap '[[ -n $z ]] && kill "$z" 2>/dev/null; exit' TERM
+    sleep "$s" & z=$!
+    wait "$z" && kill "$cmd" ) </dev/null >/dev/null 2>&1 &
+  dog=$!
+  wait "$cmd"; rc=$?
+  kill "$dog" 2>/dev/null; wait "$dog" 2>/dev/null
+  (( rc == 143 )) && rc=124
+  return "$rc"
+}
+
 # hc as an outside controller, bounded so a slow hc cannot stall a hook.
-hcq() { timeout "${HERDR_HANDOFF_HC_TIMEOUT:-6}" env -u HC_TERMINAL_ID -u HC_SCOPE hc "$@" 2>/dev/null; }
+hcq() { bounded "${HERDR_HANDOFF_HC_TIMEOUT:-6}" env -u HC_TERMINAL_ID -u HC_SCOPE hc "$@" 2>/dev/null; }
+
+# One driver per slot: flock where there is one, else a directory holding a file named by
+# the owner's pid. mkdir is atomic; a dead owner's lock is reclaimed. Reclaiming removes only
+# a dead pid's file and then only an empty directory, so a live owner is never displaced.
+
+# Is pid $1 a live driver for slot $2? (A reused pid must not be mistaken for one.)
+driver_alive() {
+  [[ $1 =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null || return 1
+  local c; c=$(ps -ww -o command= -p "$1" 2>/dev/null) || return 0
+  [[ -z $c || $c == *"hc-handoff.sh run ${2#hc-} "* ]]
+}
+
+# Does a driver hold slot $1? Clears a stale mkdir lock on the way.
+lock_held() {
+  if have flock; then
+    [[ -f "$STATE/$1.lock" ]] && ! flock -n "$STATE/$1.lock" true
+    return
+  fi
+  local d="$STATE/$1.lockd" f live=0 empty=1
+  [[ -d $d ]] || return 1
+  for f in "$d"/*; do
+    [[ -e $f ]] || continue
+    empty=0
+    if driver_alive "${f##*/}" "$1"; then live=1; else rm -f "$f"; fi
+  done
+  (( live )) && return 0
+  # An empty lock is one being taken, unless it has stayed empty for over a minute.
+  (( empty )) && [[ -z $(find "$d" -prune -mmin +1 2>/dev/null) ]] && return 0
+  rmdir "$d" 2>/dev/null
+  [[ -d $d ]]
+}
+
+# The pid of the driver holding slot $1.
+lock_holder() {
+  if have flock; then cat "$STATE/$1.pid" 2>/dev/null; return; fi
+  local f
+  for f in "$STATE/$1.lockd"/*; do [[ -e $f ]] && { printf '%s' "${f##*/}"; return; }; done
+}
+
+lock_release() { rm -f "$STATE/$1.lockd/$$"; rmdir "$STATE/$1.lockd" 2>/dev/null; }
+
+# Take slot $1 for the rest of this process's life.
+lock_acquire() {
+  if have flock; then
+    exec 9>"$STATE/$1.lock"
+    flock -n 9
+    return
+  fi
+  local d="$STATE/$1.lockd" f
+  if ! mkdir "$d" 2>/dev/null; then
+    lock_held "$1" && return 1
+    mkdir "$d" 2>/dev/null || return 1
+  fi
+  { : >"$d/$$"; } 2>/dev/null || return 1
+  # Whoever wrote second sees both files and backs off.
+  for f in "$d"/*; do
+    [[ $f == "$d/$$" ]] || { lock_release "$1"; return 1; }
+  done
+  trap "lock_release '$1'" EXIT
+}
+
+# Run a command cut loose from this terminal and process group, so it outlives the tool call.
+detach() {
+  if have setsid; then
+    setsid -f "$@" >/dev/null 2>&1 </dev/null
+  elif have perl; then   # shipped with macOS
+    perl -e 'use POSIX "setsid"; defined(my $p = fork) or exit 1; exit 0 if $p;
+             setsid() != -1 or exit 1; exec { $ARGV[0] } @ARGV; exit 127' \
+      "$@" >/dev/null 2>&1 </dev/null
+  else
+    set -m   # job control: the child gets its own process group
+    nohup "$@" >/dev/null 2>&1 </dev/null &
+    disown
+    set +m
+  fi
+}
+
+# Absolute path of the existing file $1.
+abspath() {
+  if have realpath; then realpath "$1"; return; fi
+  local d; d=$(CDPATH= cd "$(dirname "$1")" && pwd -P) || return 1
+  printf '%s/%s\n' "$d" "$(basename "$1")"
+}
+
+# HC_TERMINAL_ID in process $1's environment, if it can be read.
+proc_terminal_id() {
+  if [[ -d $PROC/$$ ]]; then
+    tr '\0' '\n' 2>/dev/null <"$PROC/$1/environ" | sed -n 's/^HC_TERMINAL_ID=//p' | head -n1
+  else
+    # macOS: ps prints the environment after the arguments, so the last match is the variable.
+    ps eww -o command= -p "$1" 2>/dev/null | tr ' ' '\n' | sed -n 's/^HC_TERMINAL_ID=//p' | tail -n1
+  fi
+}
+
+# Is there a process $1 that we can see?
+proc_visible() {
+  if [[ -d $PROC/$$ ]]; then [[ -d $PROC/$1 ]]
+  else ps -p "$1" >/dev/null 2>&1
+  fi
+}
 
 # Is $1 inside (or equal to) directory $2?
 under() { [[ $1 == "$2" || $1 == "$2"/* ]]; }
@@ -52,7 +176,7 @@ hc_terminal() {
   local cands=() pid=$PPID v n=0 c unknown=""
   [[ -n "${HC_TERMINAL_ID:-}" ]] && cands+=("$HC_TERMINAL_ID")
   while [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 && n++ < 40 )); do
-    v=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/environ" | sed -n 's/^HC_TERMINAL_ID=//p' | head -n1)
+    v=$(proc_terminal_id "$pid")
     if [[ -n $v ]] && ! printf '%s\n' ${cands[@]+"${cands[@]}"} | grep -qxF -- "$v"; then cands+=("$v"); fi
     pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
   done
@@ -80,7 +204,7 @@ owns_terminal() {
   (( rc == 3 )) && return 1
   (( rc == 0 )) || return 2
   for p in $(jq -r '.pid, .foreground.pid | select(. != null)' <<<"$j" 2>/dev/null); do
-    [[ -d /proc/$p ]] && seen=1
+    proc_visible "$p" && seen=1
     pid=$$ n=0
     while [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 && n++ < 40 )); do
       [[ $pid == "$p" ]] && return 0
@@ -175,17 +299,17 @@ cmd_start() {
   fi
   [[ -s "$f" ]] || die "handoff file is missing or empty: $f"
   grep -q '^[[:space:]]*# ' "$f" || die "handoff file has no '# ' heading: $f"
-  f=$(realpath "$f")
+  f=$(abspath "$f")
   mkdir -p "$STATE" || die "cannot create $STATE"
   local dir t key; dir=$(pwd -P); t=$(hc_terminal "$dir"); key=$(slot_key "$t" "$dir")
 
   # A driver still waiting from an earlier handoff in this terminal would act on its own
   # (older) note: stop it before arming the new one.
-  if [[ -f "$STATE/$key.lock" ]] && ! flock -n "$STATE/$key.lock" true; then
-    local old; old=$(cat "$STATE/$key.pid" 2>/dev/null)
+  if lock_held "$key"; then
+    local old; old=$(lock_holder "$key")
     [[ $old =~ ^[0-9]+$ ]] && kill "$old" 2>/dev/null
-    local i; for i in $(seq 1 30); do flock -n "$STATE/$key.lock" true && break; sleep 0.1; done
-    flock -n "$STATE/$key.lock" true || die "an earlier handoff driver is still running (pid ${old:-?})"
+    local i; for i in $(seq 1 30); do lock_held "$key" || break; sleep 0.1; done
+    ! lock_held "$key" || die "an earlier handoff driver is still running (pid ${old:-?})"
   fi
 
   # Arm the SessionStart hook. Works even without hc (manual /clear).
@@ -196,7 +320,7 @@ cmd_start() {
     echo "armed (no hc): run /clear yourself; the note will be loaded"
     return 0
   fi
-  setsid -f "$0" run "$t" "$mode" "$f" >/dev/null 2>&1 </dev/null || die "failed to detach"
+  detach "$0" run "$t" "$mode" "$f" || die "failed to detach"
   echo launched
 }
 
@@ -208,8 +332,7 @@ cmd_run() {
   unset HC_TERMINAL_ID HC_SCOPE
   mkdir -p "$STATE"
 
-  exec 9>"$STATE/$key.lock"
-  flock -n 9 || { log "already running; abort"; exit 1; }
+  lock_acquire "$key" || { log "already running; abort"; exit 1; }
   echo $$ >"$STATE/$key.pid"
 
   status() { hc get "$T" --json 2>/dev/null | jq -r '.status.state // "none"'; }
