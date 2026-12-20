@@ -192,7 +192,7 @@ hc_terminal() {
     esac
   done
   [[ -n $unknown ]] && { printf '%s' "$unknown"; return; }
-  terminal_by_cwd "$dir" "$@"
+  [[ -n ${HC_OWN_ONLY:-} ]] || terminal_by_cwd "$dir" "$@"
 }
 
 # 0: terminal $1's process (or its foreground process) is an ancestor of this one.
@@ -256,26 +256,38 @@ slot_key() {
 # The slot a hook acts on; $1 = the hook's JSON input. Prints nothing when no handoff is
 # armed for this directory, which is the common case and costs no hc call.
 hook_slot() {
-  local cwd p d key armed=() terms=() t
+  local cwd p d ttl key armed=() terms=() far=() t=""
   cwd=$(jq -r '.cwd // empty' 2>/dev/null <<<"$1")
   [[ -n $cwd ]] || cwd=$PWD
   cwd=$(cd "$cwd" 2>/dev/null && pwd -P) || cwd=$PWD
   for p in "$STATE"/*.pending; do
     [[ -f $p ]] || continue
-    d=$(sed -n 5p "$p")
+    { read -r _; read -r _; read -r ttl; read -r _; read -r d; } <"$p"
+    [[ $ttl =~ ^[0-9]+$ ]] || ttl=120
+    # A stale arm (its driver was killed) must not cost every hook an hc call.
+    [[ -n $(find "$p" -mmin "+$ttl" 2>/dev/null) ]] && continue
+    key=$(basename "$p" .pending)
     # Arms are tagged with the directory `start` ran in; untagged ones (older versions) match.
     if [[ -z $d ]] || under "$cwd" "$d" || under "$d" "$cwd"; then
-      key=$(basename "$p" .pending); armed+=("$key")
+      armed+=("$key")
       [[ $key == hc-* ]] && terms+=("${key#hc-}")
+    elif [[ $key == hc-* ]]; then
+      # The agent may have cd'd elsewhere in the command that ran `start`: such an arm is
+      # taken only by the terminal this hook provably runs in, never by directory.
+      far+=("${key#hc-}")
     fi
   done
-  (( ${#armed[@]} )) || return 0
+  (( ${#armed[@]} + ${#far[@]} )) || return 0
   if (( ${#terms[@]} )); then
     t=$(hc_terminal "$cwd" "${terms[@]}")
-    [[ -n $t && -f "$STATE/hc-$t.pending" ]] && { printf 'hc-%s' "$t"; return; }
+  elif (( ${#far[@]} )); then
+    t=$(HC_OWN_ONLY=1 hc_terminal "$cwd" "${far[@]}")
   fi
+  [[ -n $t && -f "$STATE/hc-$t.pending" ]] && { printf 'hc-%s' "$t"; return; }
   key=$(slot_key "" "$cwd")
-  [[ -f "$STATE/$key.pending" ]] && printf '%s' "$key"
+  [[ -f "$STATE/$key.pending" ]] && { printf '%s' "$key"; return; }
+  log "hook: armed slot(s) ${armed[*]+${armed[*]}} ${far[*]+${far[*]/#/hc-}} ignored: cwd=$cwd, no matching terminal"
+  return 0
 }
 
 cmd_path() {
