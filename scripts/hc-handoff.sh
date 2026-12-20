@@ -256,26 +256,34 @@ slot_key() {
 # The slot a hook acts on; $1 = the hook's JSON input. Prints nothing when no handoff is
 # armed for this directory, which is the common case and costs no hc call.
 hook_slot() {
-  local cwd p d key armed=() terms=() t
+  local cwd p d key armed=() terms=() t ignored=()
   cwd=$(jq -r '.cwd // empty' 2>/dev/null <<<"$1")
   [[ -n $cwd ]] || cwd=$PWD
   cwd=$(cd "$cwd" 2>/dev/null && pwd -P) || cwd=$PWD
   for p in "$STATE"/*.pending; do
     [[ -f $p ]] || continue
-    d=$(sed -n 5p "$p")
-    # Arms are tagged with the directory `start` ran in; untagged ones (older versions) match.
-    if [[ -z $d ]] || under "$cwd" "$d" || under "$d" "$cwd"; then
-      key=$(basename "$p" .pending); armed+=("$key")
-      [[ $key == hc-* ]] && terms+=("${key#hc-}")
+    d=$(sed -n 5p "$p"); key=$(basename "$p" .pending)
+    # A terminal's arm is found by the terminal, not by the directory `start` ran in: the
+    # agent may have cd'd elsewhere in that same command. Other arms need a directory match;
+    # untagged ones (older versions) match.
+    if [[ $key == hc-* ]]; then
+      armed+=("$key"); terms+=("${key#hc-}")
+    elif [[ -z $d ]] || under "$cwd" "$d" || under "$d" "$cwd"; then
+      armed+=("$key")
+    else
+      ignored+=("$key(armed dir=$d)")
     fi
   done
-  (( ${#armed[@]} )) || return 0
   if (( ${#terms[@]} )); then
     t=$(hc_terminal "$cwd" "${terms[@]}")
     [[ -n $t && -f "$STATE/hc-$t.pending" ]] && { printf 'hc-%s' "$t"; return; }
   fi
   key=$(slot_key "" "$cwd")
-  [[ -f "$STATE/$key.pending" ]] && printf '%s' "$key"
+  [[ -f "$STATE/$key.pending" ]] && { printf '%s' "$key"; return; }
+  if (( ${#armed[@]} + ${#ignored[@]} )); then
+    log "hook: armed slot(s) ${armed[*]+${armed[*]}} ${ignored[*]+${ignored[*]}} ignored: cwd=$cwd, no matching terminal or directory"
+  fi
+  return 0
 }
 
 cmd_path() {
