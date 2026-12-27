@@ -32,7 +32,8 @@ set -uo pipefail
 # plugin is installed beside it (Claude Code's and Codex's caches keep one directory per
 # version), run that one instead, so an update applies to running sessions without a restart.
 # Muse Code's cache is not version-named and its hooks need approval after an update, so it is
-# left alone. New hook registrations (hooks/hooks.json) still need a new session.
+# left alone. New hook registrations (hooks/hooks.json) still need a new session, and every
+# later version must keep accepting the subcommands older hooks and skills call.
 ver_gt() {
   local IFS=. a b i
   read -r -a a <<<"$1"; read -r -a b <<<"$2"

@@ -61,7 +61,8 @@ scripts/update-all.sh   # from a checkout: updates Claude Code, Codex and Muse C
 Running Claude Code and Codex sessions switch to the update at their next handoff, without a
 restart: the script they started with hands over to the newest copy installed beside it (from
 0.4.4 on; sessions started with an older copy need one restart). A change to the hook list
-itself still needs a new session. Muse Code turns the plugin's hooks off until you run
+itself still needs a new session. The highest version in the agent's cache wins, even one
+installed from a branch: after a rollback, remove the higher version's cache directory. Muse Code turns the plugin's hooks off until you run
 `muse plugins approve herdr-handoff`, and its running sessions keep their copy.
 
 Requirements: `hc` (herdr-core) and `jq`, on Linux or macOS. macOS needs nothing from

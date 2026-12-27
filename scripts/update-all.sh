@@ -25,7 +25,10 @@ fi
 
 # `codex plugin list` also queries remote marketplaces, so look in the config instead.
 if command -v codex >/dev/null && grep -qF "[plugins.\"$name@$name\"]" "${CODEX_HOME:-$HOME/.codex}/config.toml" 2>/dev/null; then
-  step codex plugin marketplace upgrade "$name"   # Git sources; a local path is read as it is
+  # Only Git marketplaces have a snapshot to refresh; a local one is read as it is.
+  if ! grep -A3 -F "[marketplaces.$name]" "${CODEX_HOME:-$HOME/.codex}/config.toml" | grep -q 'source_type = "local"'; then
+    step codex plugin marketplace upgrade "$name"
+  fi
   step codex plugin add "$name@$name"
   echo "Codex: if the hooks changed, trust them at the next start (\"Hooks need review\")."
 else
