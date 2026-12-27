@@ -53,7 +53,18 @@ muse plugins approve herdr-handoff
 # after pulling changes: muse plugins update herdr-handoff && muse plugins approve herdr-handoff
 ```
 
-After an update, Codex asks to trust the hooks again and Muse Code needs `approve` again.
+### Update
+
+```sh
+scripts/update-all.sh   # from a checkout: updates Claude Code, Codex and Muse Code installs
+```
+
+Running Claude Code and Codex sessions switch to the update at their next handoff, without a
+restart: the script they started with hands over to the newest copy installed beside it (from
+0.4.4 on; sessions started with an older copy need one restart). A change to the hook list
+itself still needs a new session. The highest version in the agent's cache wins, even one
+installed from a branch: after a rollback, remove the higher version's cache directory. Muse Code turns the plugin's hooks off until you run
+`muse plugins approve herdr-handoff`, and its running sessions keep their copy.
 
 Requirements: `hc` (herdr-core) and `jq`, on Linux or macOS. macOS needs nothing from
 util-linux or coreutils, and the script is written for its `/bin/bash` 3.2. If `jq` is not

@@ -38,6 +38,39 @@
 # realpath and /proc are used when present and replaced when not.
 set -uo pipefail
 
+# A running agent keeps calling the plugin copy it started with. When a newer copy of this
+# plugin is installed beside it (Claude Code's and Codex's caches keep one directory per
+# version), run that one instead, so an update applies to running sessions without a restart.
+# Muse Code's cache is not version-named and its hooks need approval after an update, so it is
+# left alone. New hook registrations (hooks/hooks.json) still need a new session, and every
+# later version must keep accepting the subcommands older hooks and skills call.
+ver_gt() {
+  local IFS=. a b i
+  read -r -a a <<<"$1"; read -r -a b <<<"$2"
+  for i in 0 1 2; do
+    (( 10#${a[i]} > 10#${b[i]} )) && return 0
+    (( 10#${a[i]} < 10#${b[i]} )) && return 1
+  done
+  return 1
+}
+newest_copy() {
+  local self=$1 d v best="" bestv=""
+  [[ ${self##*/} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  for d in "${self%/*}"/*; do
+    v=${d##*/}
+    [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -f $d/scripts/hc-handoff.sh ]] || continue
+    if [[ -z $bestv ]] || ver_gt "$v" "$bestv"; then best=$d bestv=$v; fi
+  done
+  printf '%s' "$best"
+}
+if [[ -z ${HERDR_HANDOFF_FORWARDED:-} ]]; then
+  _self=$(cd "${0%/*}/.." 2>/dev/null && pwd -P)
+  _newest=$(newest_copy "$_self")
+  if [[ -n $_newest && $_newest != "$_self" ]]; then
+    HERDR_HANDOFF_FORWARDED=1 exec "$_newest/scripts/hc-handoff.sh" "$@"
+  fi
+fi
+
 DIR="${HERDR_HANDOFF_DIR:-$HOME/handoffs}"
 STATE="$DIR/.state"
 LOG="$DIR/.hc-handoff.log"
