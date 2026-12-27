@@ -72,9 +72,10 @@ case "$1" in
       other) pid=$FAKE_OTHER_PID ;;
       *) exit 3 ;;
     esac
-    printf '{"status":{"state":"%s","app":"claude-code"},"agent":"claude-code","pid":%s}\n' \
-      "$(cat "$FAKE/status")" "$pid" ;;
+    printf '{"status":{"state":"%s","app":"claude-code"},"agent":"claude-code","pid":%s,"turn":%s}\n' \
+      "$(cat "$FAKE/status")" "$pid" "$(grep -c "" "$FAKE/sent")" ;;
   send) printf '%s\n' "$3" >>"$FAKE/sent" ;;
+  read) printf '────────────\n\xe2\x9d\xaf \n────────────\n' ;;
   ls) echo '{"terminals":[]}' ;;
 esac
 EOF

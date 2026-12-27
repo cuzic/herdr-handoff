@@ -26,7 +26,7 @@ next message (the arm is kept for 24 h).
 
 The driver is outside the session being cleared, so no workflow state lives in the
 conversation. It never sends `/clear` when the terminal is blocked (e.g. a permission
-prompt), errored, or the note is missing. After `/clear` it waits for the hook's signal,
+prompt), errored, the note is missing, or its input box cannot be emptied (see below). After `/clear` it waits for the hook's signal,
 not for a turn end (`/clear` does not always report one).
 
 ## Install
@@ -59,10 +59,12 @@ muse plugins approve herdr-handoff
 scripts/update-all.sh   # from a checkout: updates Claude Code, Codex and Muse Code installs
 ```
 
-Running Claude Code and Codex sessions switch to the update at their next handoff, without a
-restart: the script they started with hands over to the newest copy installed beside it (from
-0.4.4 on; sessions started with an older copy need one restart). A change to the hook list
-itself still needs a new session. The highest version in the agent's cache wins, even one
+In a running Claude Code session, `/reload-plugins` switches to the update, hook list
+included (checked: a session started on 0.4.1 got 0.5.0's compact and StopFailure hooks, and
+its Stop hook ran the 0.5.0 script). Without it, running Claude Code and Codex sessions still
+switch at their next handoff: the script they started with hands over to the newest copy
+installed beside it (from 0.4.4 on), but a change to the hook list then needs a new session
+(Codex: a restart, and trusting the changed hooks). The highest version in the agent's cache wins, even one
 installed from a branch: after a rollback, remove the higher version's cache directory. Muse Code turns the plugin's hooks off until you run
 `muse plugins approve herdr-handoff`, and its running sessions keep their copy.
 
@@ -135,7 +137,7 @@ before.
 
 ## Failures
 
-Every abort (timeout, blocked or errored terminal, note missing, `/clear` or the prompt not
+Every abort (timeout, blocked or errored terminal, note missing, input box not emptied, `/clear` or the prompt not
 sent, note not loaded) is logged, labels the terminal `handoff=failed:<reason>` and runs
 `HERDR_HANDOFF_NOTIFY`, e.g. `export HERDR_HANDOFF_NOTIFY='notify-send herdr-handoff "$1"'`.
 `armed (no hc)` is logged and notified too. The next handoff clears the label.
@@ -169,6 +171,36 @@ for the hooks, the only one with a handoff armed. If that is ambiguous, `start` 
 The hooks call hc only when a handoff is armed for their directory, so other turns are not
 slowed down. Each hc call made by a hook or by `start` is limited to `HERDR_HANDOFF_HC_TIMEOUT`
 seconds (default 6).
+
+## The input box
+
+Text left in the input box (typed, pasted, or a paste cut short) would be sent together
+with `/clear`, which then does not run: the agent gets `garbage/clear` as a prompt. So before
+`/clear` and before the auto prompt the driver empties the box and checks it:
+
+1. one `esc` (closes a slash-command menu; skipped while the agent is working, where it would
+   interrupt a turn), then rounds of `ctrl+u ctrl+k backspace delete` ×8;
+2. the box is the screen (`hc read`) from the last line starting with `❯` (Claude Code, Muse
+   Code) or `›` (Codex) to the rule or blank line under it. A grey placeholder or suggestion
+   reads like text, so "empty" means another round leaves the box as it was. No box on
+   screen, or still changing after 6 rounds: `handoff=failed:clear-input`, no `/clear`;
+3. `/clear` still in the box after it was sent: empty it and send again (at most twice more,
+   then `failed:clear-stuck`);
+4. the auto prompt: if `hc send` saw no turn start and text is left in the box, press Enter;
+   if that does not start it either, empty the box and send once more. An empty box is taken
+   as sent, so the prompt is never sent twice.
+
+Keys, checked on Claude Code 2.1.358, Codex 0.172.0 and Muse Code 1.5.5 in hc terminals:
+
+| Key | Claude Code | Codex | Muse Code |
+|---|---|---|---|
+| `ctrl+u` / `ctrl+k` / `backspace` / `delete` rounds: one line, 4 lines with the cursor in the middle, 16 long lines | emptied | emptied | emptied |
+| the same keys on an empty box | nothing | nothing | nothing |
+| one `esc` on an empty box | nothing | nothing | nothing |
+| one `esc`, then the rounds, with `/cle` and its menu open | emptied | emptied | emptied |
+| empty box looks like | `❯ ` or `❯ Try "…"` / a suggested prompt | `› Ask Codex to do anything` | `❯` |
+| a multi-line prompt from `hc send` | one message | one message | one message |
+| not used | `esc esc` (rewind menu) | `ctrl+c` (quits when empty) | |
 
 ## How it decides "the turn has ended"
 
