@@ -35,9 +35,10 @@ git -C "$W/proj" init -q && git -C "$W/proj" -c user.name=t -c user.email=t@t co
 fail=0; check() { [[ $2 == "$3" ]] || { echo "FAIL $1: got '$2' want '$3'"; fail=1; }; }
 has() { grep -qF -- "$2" "$F/$1" 2>/dev/null && echo y; }
 
-note() {  # note <round> <max> <verify> [waiting_on]
-  printf -- '---\nround: %s   # next\nmax: %s\ngoal: g\ndone_when: d\nverify: %s\nwaiting_on: %s\n---\n# 引継書: t\n' \
-    "$1" "$2" "$3" "${4:-none}" >"$W/n.md"
+note() {  # note <round> <max> <verify> [waiting_on] [more front matter lines]
+  printf -- '---\nround: %s   # next\nmax: %s\ngoal: g\ndone_when: d\nverify: %s\nwaiting_on: %s\n%s---\n# 引継書: t\n' \
+    "$1" "$2" "$3" "${4:-none}" "${5:+$5
+}" >"$W/n.md"
 }
 # cycle [status]: one handoff of $W/n.md in terminal t1; returns the driver's exit code.
 cycle() {
@@ -90,6 +91,41 @@ check "verify pass: done" "$(has labels handoff=done)" y
 note 10 09 "grep -q 'a #b' \"$W/v\""; echo 'a #b' >"$W/v"; cycle
 check "verify as written, before max; 09 is decimal" "$(has labels handoff=done)" y
 note 10 09 none; cycle; check "10 > 09" "$(has labels handoff=stopped:max-rounds)" y
+
+# progress: replaces HEAD; same output (or a failing command) twice in a row stops.
+rm -f "$S/hc-t1.loop"; echo a >"$W/p"
+for r in 2 3; do note $r 9 none none "progress: cat '$W/p'"; cycle; done
+git -C "$W/proj" -c user.name=t -c user.email=t@t commit -q --allow-empty -m p
+note 4 9 none none "progress: cat '$W/p'"; cycle
+check "progress unchanged: stopped despite a commit" "$(has notified 'progress (cat')" y
+for r in 2 3; do note $r 9 none none "progress: cat '$W/p'"; cycle; done
+echo b >"$W/p"; note 4 9 none none "progress: cat '$W/p'"; cycle
+check "new progress output continues" "$(has sent /clear)" y
+rm -f "$S/hc-t1.loop"
+for r in 2 3 4; do note $r 9 none none 'progress: exit 1'; cycle; done
+check "failing progress counts as none" "$(has labels handoff=stopped:no-progress)" y
+
+# wait_until: polled until it passes; a round that waited does not count as no progress.
+export HERDR_HANDOFF_WAIT_INTERVAL=0.2
+rm -f "$S/hc-t1.loop" "$W/go"; note 2 9 none; cycle
+( sleep 1; touch "$W/go" ) & note 3 9 none none "wait_until: test -e '$W/go'"; cycle
+check "wait_until: waited, then /clear" "$(has labels handoff=waiting)$(has sent /clear)" yy
+check "wait_until: label cleared" "$(sed -n '/^handoff=waiting$/,$p' "$F/labels" | grep -c '^handoff=$')" 1
+note 4 9 none; cycle; check "a waited round is not counted" "$(has sent /clear)" y
+HERDR_HANDOFF_WAIT_MAX=0 note 5 9 none none 'wait_until: false'; HERDR_HANDOFF_WAIT_MAX=0 cycle
+check "wait_until: timeout stops" "$(has labels handoff=stopped:wait-timeout)$(has sent /clear)" y
+unset HERDR_HANDOFF_WAIT_INTERVAL
+
+# A stop says goal, waiting_on and the last heading; resume runs the note with the answer.
+note 5 9 none 'ユーザーの判断'; cycle
+check "notify summary" "$(has notified 'goal: g; waiting_on: ユーザーの判断; last: 引継書: t')" y
+: >"$F/sent"; echo done >"$F/status"
+"$BASH_UT" "$SCRIPT" resume t1 'A にする' >/dev/null
+for i in $(seq 1 100); do grep -qx /clear "$F/sent" && { touch "$S/hc-t1.loaded"; break; }; sleep 0.1; done
+for i in $(seq 1 100); do grep -q 'オーナーの回答: A にする' "$F/sent" && break; sleep 0.1; done
+check "resume: answer in the prompt" "$(has sent 'オーナーの回答: A にする')" y
+check "resume: the same round" "$(has sent 'ラウンド 5/9')" y
+check "resume: nothing to resume now" "$("$BASH_UT" "$SCRIPT" resume t1 2>&1 | grep -c 'no stopped loop')" 1
 
 # Failures are labelled and notified.
 printf '# 引継書: plain\n' >"$W/n.md"; cycle error; rc=$?
