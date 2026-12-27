@@ -15,7 +15,8 @@ done
 cat >"$W/bin/hc" <<H
 #!$BASH_UT
 case \$1 in
-  get) [[ \$2 == t8w ]] && { echo '{"pid":999999999}'; exit 0; }; exit 3 ;;
+  get) [[ \$2 == t8w ]] && { echo '{"pid":999999999}'; exit 0; }
+       [[ \$2 == old ]] && { echo '{"pid":999999999,"state":"finished"}'; exit 0; }; exit 3 ;;
   ls)  echo '{"terminals":[{"address":"X","cwd":"$W/proj","status":"working","state":"live","agent":"claude-code"}]}' ;;
 esac
 H
@@ -34,5 +35,8 @@ rm -f "$W"/.state/*; arm X; touch -t 202001010000 "$W/.state/hc-X.pending"; : >"
 run gone stop;                  check "stale arm skipped quietly" "$(cat "$W/.hc-handoff.log")" ""
 rm -f "$W"/.state/*; printf 'load\n%s\n120\n\n%s\n' "$W/n.md" "$W/proj/a" >"$W/.state/hc-X.pending"
 run gone stop;                  check "same-dir arm still found by directory" "$(has hc-X.stopped)" y
+# Codex's daemon names a terminal that has since finished: not trusted, found by directory.
+rm -f "$W"/.state/*; printf 'load\n%s\n120\n\n%s\n' "$W/n.md" "$W/proj/a" >"$W/.state/hc-X.pending"
+run old stop;                   check "finished terminal's ID is not trusted" "$(has hc-X.stopped)" y
 (( fail )) || echo PASS
 exit $fail

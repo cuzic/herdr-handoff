@@ -38,12 +38,18 @@ Claude Code:
 /plugin install herdr-handoff@herdr-handoff
 ```
 
-Codex (then trust the plugin's 2 hooks at the next start: "Hooks need review" → trust):
+Codex (then trust the plugin's hooks at the next start: "Hooks need review" → trust):
 
 ```sh
 codex plugin marketplace add cuzic/herdr-handoff   # or a local checkout path
 codex plugin add herdr-handoff@herdr-handoff
 ```
+
+Codex runs hooks in a shared app-server daemon, which updates itself and may be newer
+than the `codex` you start. Trust the hooks from a `codex` of the daemon's version: an older
+one does not ask, while the daemon refuses every hook of the plugin ("Hook failed: plugin
+contents changed; hook approval required"). Seen with a 0.172 TUI on a 0.180 daemon; the
+daemon's own binary is under `~/.codex/packages/app-server-daemon/releases/<version>/bin/`.
 
 Muse Code (hooks stay off until approved):
 

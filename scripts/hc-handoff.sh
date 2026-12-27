@@ -271,6 +271,9 @@ owns_terminal() {
   j=$(hcq get "$1" --json); rc=$?
   (( rc == 3 )) && return 1
   (( rc == 0 )) || return 2
+  # A finished terminal is no one's, even though its pid can no longer be seen (Codex's
+  # long-lived daemon keeps the ID of the terminal that started it, long after it ended).
+  [[ $(jq -r '.state // "live"' <<<"$j" 2>/dev/null) == live ]] || return 1
   for p in $(jq -r '.pid, .foreground.pid | select(. != null)' <<<"$j" 2>/dev/null); do
     proc_visible "$p" && seen=1
     pid=$$ n=0
@@ -444,8 +447,10 @@ cmd_run() {
   # Code, Muse Code) or, for Codex, ending at most 3 lines above the bottom of the screen.
   # Empty when there is no such box (a dialog or menu hides it).
   input_box() {
-    hc read "$T" 2>/dev/null | awk '
-      { line[NR] = $0 }
+    # Bytes, not characters (C locale), so Codex's animated braille dots (U+2800-U+28FF)
+    # drawn over an empty box can be dropped: they would never let the box look settled.
+    hc read "$T" 2>/dev/null | LC_ALL=C awk '
+      { gsub(/\342[\240-\243][\200-\277]/, ""); line[NR] = $0 }
       END {
         last = NR; while (last > 0 && line[last] ~ /^[ \t]*$/) last--
         for (i = 1; i <= last; i++) {
