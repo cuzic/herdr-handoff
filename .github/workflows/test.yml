@@ -21,3 +21,4 @@ jobs:
       # /bin/bash is 3.2 on macOS, with BSD ps, find and sed.
       - run: tests/portability.sh
       - run: tests/hook-slot.sh
+      - run: tests/loop.sh
