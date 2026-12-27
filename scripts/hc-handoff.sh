@@ -16,7 +16,8 @@
 #
 # The driver waits for the current reply to end (Stop hook; background agents may keep running,
 # they survive /clear), checks the note, and sends /clear. It never
-# sends /clear if the terminal is blocked, errored, or the note is missing. After /clear it
+# sends /clear if the terminal is blocked, errored, the note is missing or the input box
+# will not empty (leftover text would swallow it). After /clear it
 # waits for the hook's "loaded" signal (not for a turn to end) before sending anything.
 # A failure labels the terminal handoff=failed:<reason> and runs HERDR_HANDOFF_NOTIFY.
 #
@@ -436,6 +437,38 @@ cmd_run() {
   echo $$ >"$STATE/$key.pid"
 
   status() { hc get "$T" --json 2>/dev/null | jq -r '.status.state // "none"'; }
+  turn() { hc get "$T" --json 2>/dev/null | jq -r '.turn // 0'; }
+  # The input box as hc reads it: from the last line starting with the prompt mark (❯ for
+  # Claude Code and Muse Code, › for Codex) to the rule or blank line under it. Empty when
+  # no prompt line is on screen (a dialog, a menu that hides it).
+  input_box() {
+    hc read "$T" 2>/dev/null | awk '/^(❯|›)/ { buf = ""; on = 1 }
+      on { if ($0 ~ /^[ \t]*$/ || index($0, "────────") == 1) { on = 0; next } buf = buf $0 "\n" }
+      END { printf "%s", buf }'
+  }
+  # clear_input [noesc]: empty the input box, leaving its emptied look in EMPTY_BOX.
+  # Keys checked in Claude Code, Codex and Muse Code: ctrl+u, ctrl+k, backspace and delete
+  # remove a line and join the next, whatever the cursor's place, and do nothing in an empty
+  # box; one esc closes a slash-command menu and does nothing in an empty box. Not ctrl+c
+  # (quits Codex when empty) and never two esc (Claude Code's rewind menu). A grey suggestion
+  # or placeholder cannot be told from text, so "empty" is: another round changes nothing.
+  local CLEAR_KEYS=() EMPTY_BOX=""
+  for n in 1 2 3 4 5 6 7 8; do CLEAR_KEYS+=(ctrl+u ctrl+k backspace delete); done
+  clear_input() {
+    local prev cur n
+    # esc interrupts a running turn: only when the agent is not working.
+    [[ ${1:-} == noesc || $(status) == working ]] || { hcq keys "$T" esc >/dev/null; sleep 0.3; }
+    prev=$(input_box)
+    for n in 1 2 3 4 5 6; do
+      [[ -n $prev ]] || return 1
+      hcq keys "$T" "${CLEAR_KEYS[@]}" >/dev/null || return 1
+      sleep 0.3
+      cur=$(input_box)
+      [[ $cur == "$prev" ]] && { EMPTY_BOX=$cur; return 0; }
+      prev=$cur
+    done
+    return 1
+  }
   # Only touch the slot while it still holds our note (a newer handoff replaces it).
   ours() { [[ $(sed -n 2p "$STATE/$key.pending" 2>/dev/null) == "$F" ]]; }
   disarm() { ours && rm -f "$STATE/$key.pending"; }
@@ -543,24 +576,49 @@ cmd_run() {
   if (( lazy )) && [[ $mode == load ]]; then arm 1440; else arm 120; fi
   # hc send waits (~5s) for a turn to start, and /clear never starts one: don't block on it.
   rm -f "$STATE/$key.compacted"
-  hc send "$T" "/clear" >/dev/null 2>&1 &
-  local sender=$!
-  log "sent /clear"
+  # Leftover text in the input box would turn "/clear" into part of a prompt: empty it first,
+  # and send /clear again (twice at most) if it is still sitting in the box afterwards.
+  local sender tries=0 sent
+  send_clear() {
+    clear_input || fail clear-input "input box could not be emptied (or is not on screen); no /clear"
+    hc send "$T" "/clear" >/dev/null 2>&1 &
+    sender=$! sent=0
+    log "sent /clear"
+  }
+  clear_stuck() { input_box | grep -qF /clear; }
+  retry_clear() {
+    (( tries++ < 2 )) || fail clear-stuck "/clear stayed in the input box after 3 sends"
+    log "/clear is still in the input box; emptying it and sending /clear again"
+    send_clear
+  }
+  send_clear
 
   if (( lazy )); then
     # The hook fires with the next prompt. Make sure /clear went through first.
-    for i in $(seq 1 100); do kill -0 "$sender" 2>/dev/null || break; sleep 0.1; done
-    if ! kill -0 "$sender" 2>/dev/null && ! wait "$sender"; then
-      fail send-clear "send /clear failed"
-    fi
+    while :; do
+      for i in $(seq 1 100); do kill -0 "$sender" 2>/dev/null || break; sleep 0.1; done
+      if ! kill -0 "$sender" 2>/dev/null && ! wait "$sender"; then
+        fail send-clear "send /clear failed"
+      fi
+      sleep 1
+      clear_stuck || break
+      retry_clear
+    done
     [[ $mode == auto ]] || { log "load mode; the note loads with the next prompt; done"; exit 0; }
     sleep "${HERDR_HANDOFF_SETTLE:-0.5}"
   else
     # 3. Wait for the hook's signal (do not rely on hc wait: /clear may not report a turn end).
     for i in $(seq 1 600); do
       [[ -e "$STATE/$key.loaded" ]] && break
-      if (( i % 10 == 0 )) && ! kill -0 "$sender" 2>/dev/null && ! wait "$sender"; then
-        fail send-clear "send /clear failed"
+      if (( i % 10 == 0 )); then
+        if (( !sent )); then
+          if ! kill -0 "$sender" 2>/dev/null; then
+            wait "$sender" || fail send-clear "send /clear failed"
+            sent=1
+          fi
+        elif clear_stuck; then
+          retry_clear
+        fi
       fi
       sleep 0.1
     done
@@ -591,9 +649,26 @@ cmd_run() {
   prompt=${prompt//\{round\}/$round}
   prompt=${prompt//\{max\}/${max:-}}
   prompt=${prompt//\{compacted\}/$STATE/$key.compacted}
-  if ! hc send "$T" "$prompt$vnote" >/dev/null 2>&1; then
-    log "send auto prompt failed"; report "$T" failed:send-prompt "send auto prompt failed ($F)"; exit 1
-  fi
+  # Keep the arm on these failures: the next prompt typed by hand still loads the note.
+  fail_keep() { log "$2"; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
+  clear_input || fail_keep clear-input "input box could not be emptied; auto prompt not sent"
+  local t0 tries=0 out; t0=$(turn)
+  out=$(hc send "$T" "$prompt$vnote" --json 2>/dev/null) || fail_keep send-prompt "send auto prompt failed"
+  # hc saw the turn start, or a new turn: it went in. Otherwise text left in the box gets an
+  # Enter, then one more clean send. An empty box is taken as sent (never sent twice).
+  while [[ $(jq -r '.started // empty' <<<"$out" 2>/dev/null) != true ]] && (( $(turn) <= t0 )); do
+    sleep 1
+    (( $(turn) > t0 )) && break
+    [[ $(input_box) == "$EMPTY_BOX" ]] && { log "no new turn seen, input box empty: taken as sent"; break; }
+    case $((++tries)) in
+      1) log "auto prompt still in the input box; pressing Enter"; hcq keys "$T" enter >/dev/null ;;
+      2) log "auto prompt still in the input box; emptying it and sending again"
+         clear_input noesc || fail_keep clear-input "input box could not be emptied; auto prompt not sent"
+         out=$(hc send "$T" "$prompt$vnote" --json 2>/dev/null) || fail_keep send-prompt "send auto prompt failed" ;;
+      *) fail_keep prompt-stuck "auto prompt stayed in the input box" ;;
+    esac
+    sleep 2
+  done
   log "sent auto prompt"
   [[ -n $round ]] && hcq label "$T" "handoff.round=$round/$max" >/dev/null
   if (( lazy )); then

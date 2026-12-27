@@ -6,11 +6,23 @@ SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/scripts/hc-handoff.sh"
 BASH_UT="${BASH_UNDER_TEST:-/bin/bash}"
 W=$(mktemp -d); W=$(cd "$W" && pwd -P); trap 'rm -rf "$W"' EXIT
 F="$W/fake"; S="$W/h/.state"; mkdir -p "$F" "$S" "$W/proj"
+# The input box is $F/box: ctrl+u empties it, enter submits it, a paste onto leftovers (or
+# the one send after $F/eat-once) stays in it. A prompt that goes in starts a turn.
 cat >"$W/hc" <<H
 #!$BASH_UT
+B="$F/box"; N="$F/turn"
+inc() { echo \$(( \$(cat "\$N" 2>/dev/null || echo 0) + 1 )) >"\$N"; }
 case \$1 in
-  get) printf '{"status":{"state":"%s","app":"claude-code"},"agent":"claude-code","pid":999999999}\n' "\$(cat "$F/status")" ;;
-  send) printf '%s\n' "\$3" >>"$F/sent" ;;
+  get) printf '{"status":{"state":"%s","app":"claude-code"},"agent":"claude-code","pid":999999999,"turn":%s}\n' \
+         "\$(cat "$F/status")" "\$(cat "\$N" 2>/dev/null || echo 0)" ;;
+  read) [[ -e "$F/noprompt" ]] || printf 'header\n\xe2\x9d\xaf %s\n────────────\nfooter\n' "\$(cat "\$B" 2>/dev/null)" ;;
+  keys) shift 2; printf '%s\n' "\$*" >>"$F/keys"
+        for k; do case \$k in
+          ctrl+u) : >"\$B" ;;
+          enter) [[ -s \$B ]] && { cat "\$B" >>"$F/sent"; echo >>"$F/sent"; : >"\$B"; inc; } ;;
+        esac; done ;;
+  send) if [[ -s \$B ]] || rm "$F/eat-once" 2>/dev/null; then printf '%s' "\$3" >>"\$B"
+        else printf '%s\n' "\$3" >>"$F/sent"; [[ \$3 == /clear ]] || inc; fi ;;
   label) shift 2; printf '%s\n' "\$@" >>"$F/labels" ;;
   ls) echo '{"terminals":[]}' ;;
 esac
@@ -28,7 +40,7 @@ note() {  # note <round> <max> <verify> [waiting_on]
 }
 # cycle [status]: one handoff of $W/n.md in terminal t1; returns the driver's exit code.
 cycle() {
-  : >"$F/sent"; : >"$F/labels"; : >"$F/notified"; echo "${1:-done}" >"$F/status"
+  : >"$F/sent"; : >"$F/labels"; : >"$F/notified"; : >"$F/keys"; echo "${1:-done}" >"$F/status"
   printf 'auto\n%s\n120\nclaude-code\n%s\n' "$W/n.md" "$W/proj" >"$S/hc-t1.pending"
   touch "$S/hc-t1.stopped"
   ( cd "$W/proj" && "$BASH_UT" "$SCRIPT" run t1 auto "$W/n.md" ) & local d=$! i
@@ -99,6 +111,23 @@ check "compacted: flag" "$([[ -f $S/hc-t1.compacted ]] && echo y)" y
 hook stop-failure
 check "stop-failure: label" "$(has labels handoff=stopped:rate_limit)" y
 check "stop-failure: recorded" "$(has ../h/.state/hc-t1.failure rate_limit)" y
+
+# Input box: leftovers are emptied before /clear and the prompt; a stuck /clear or prompt is
+# sent again; no prompt line on screen stops before /clear.
+printf '# 引継書: plain\n' >"$W/n.md"
+printf 'garbage' >"$F/box"; cycle
+check "leftovers emptied before /clear" "$(head -n1 "$F/sent")" /clear
+check "no esc twice in a row" "$(grep -c 'esc esc' "$F/keys")" 0
+: >"$F/eat-once"; cycle
+check "/clear stuck in the box: sent again" "$(grep -c 'still in the input box; emptying it and sending /clear again' "$W/h/.hc-handoff.log")" 1
+check "/clear stuck: prompt still sent" "$(has sent 'がコンテキストに読み込まれていなければ')" y
+( sleep 0.5; while ! grep -qx /clear "$F/sent" 2>/dev/null; do sleep 0.1; done; : >"$F/eat-once" ) &
+cycle
+check "prompt left in the box: Enter" "$(grep -c 'auto prompt still in the input box; pressing Enter' "$W/h/.hc-handoff.log")" 1
+check "prompt left in the box: sent once" "$(grep -c 'がコンテキストに読み込まれていなければ' "$F/sent")" 1
+: >"$F/noprompt"; cycle; rc=$?; rm "$F/noprompt"
+check "no input box: no /clear" "$rc$(has sent /clear)" 1
+check "no input box: label" "$(has labels handoff=failed:clear-input)" y
 
 (( fail )) || echo PASS
 exit $fail
