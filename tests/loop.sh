@@ -74,11 +74,17 @@ note 5 9 none; touch "$W/h/STOP.t1"; cycle; check "STOP.<terminal> stops" "$(has
 rm "$W/h/STOP.t1"
 note 5 9 'true'; cycle; check "verify pass: no /clear" "$(has sent /clear)" ""
 check "verify pass: done" "$(has labels handoff=done)" y
+note 10 09 "grep -q 'a #b' \"$W/v\""; echo 'a #b' >"$W/v"; cycle
+check "verify as written, before max; 09 is decimal" "$(has labels handoff=done)" y
+note 10 09 none; cycle; check "10 > 09" "$(has labels handoff=stopped:max-rounds)" y
 
 # Failures are labelled and notified.
 printf '# 引継書: plain\n' >"$W/n.md"; cycle error; rc=$?
 check "error: exit 1" $rc 1
 check "error: label" "$(has labels handoff=failed:status-error)" y
+echo "2 - 0" >"$S/hc-t1.loop"; note 2 9 none; cycle error
+check "a failure ends the loop marker" "$([[ -f $S/hc-t1.loop ]] && echo y)" ""
+printf '# 引継書: plain\n' >"$W/n.md"
 check "error: notified" "$(has notified 'status=error')" y
 # A plain note gets the default prompt, which no longer claims the note is loaded.
 cycle; check "plain: auto prompt" "$(has sent 'がコンテキストに読み込まれていなければ')" y

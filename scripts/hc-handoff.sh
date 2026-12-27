@@ -81,13 +81,13 @@ report() {
   return 0
 }
 
-# fm <file> <key>: a value from the note's YAML-style front matter (one line; " #" starts a
-# comment); fails if the key is absent.
+# fm <file> <key>: a value from the note's YAML-style front matter (one line, taken as written;
+# " #" starts a comment except in verify); fails if the key is absent.
 fm() {
   awk -v k="$2" 'NR == 1 { if ($0 != "---") exit; next }
     $0 == "---" { exit }
-    index($0, k ":") == 1 { v = substr($0, length(k) + 2); sub(/[ \t]+#.*$/, "", v); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
-      if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2); print v; f = 1; exit }
+    index($0, k ":") == 1 { v = substr($0, length(k) + 2); if (k != "verify") sub(/[ \t]+#.*$/, "", v)
+      sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; f = 1; exit }
     END { exit !f }' "$1"
 }
 
@@ -407,7 +407,7 @@ cmd_run() {
   ours() { [[ $(sed -n 2p "$STATE/$key.pending" 2>/dev/null) == "$F" ]]; }
   disarm() { ours && rm -f "$STATE/$key.pending"; }
   # fail <reason> <log message>: give up on this handoff and say so.
-  fail() { log "$2"; disarm; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
+  fail() { log "$2"; disarm; rm -f "$STATE/$key.loop"; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
   # halt <label> <message>: end the loop here, without /clear.
   halt() { log "loop stopped: $2"; disarm; rm -f "$STATE/$key.loop"; report "$T" "$1" "loop stopped: $2 ($F)"; exit 0; }
   # arm <expiry-minutes>: (re-)write the slot the SessionStart hook consumes.
@@ -468,12 +468,27 @@ cmd_run() {
   fi
 
   # Loop: decide here, outside the agent, whether another round runs.
-  local round="" max vcmd vrc vout="" vnote="" head
+  local round="" max vcmd vrc vout="$STATE/$key.verify" vnote="" head
   if round=$(fm "$F" round); then
-    max=$(fm "$F" max)
+    round=$((10#$round)) max=$((10#$(fm "$F" max)))   # base 10: "08" is not octal
     [[ -e $DIR/STOP || -e $DIR/STOP.$T ]] && halt stopped:stop-file "STOP file ($DIR/STOP or $DIR/STOP.$T)"
-    (( round > max )) && halt stopped:max-rounds "round $round > max $max"
     case "$(fm "$F" waiting_on)" in ""|none|null|"~"|-|なし) ;; *) halt stopped:waiting "waiting_on: $(fm "$F" waiting_on)" ;; esac
+    vcmd=$(fm "$F" verify)
+    if [[ -n $vcmd && $vcmd != none ]]; then
+      log "verify: $vcmd"
+      # To a file, not $(...): processes verify leaves behind must not hold the driver.
+      (cd "${D:-.}" && bounded "${HERDR_HANDOFF_VERIFY_TIMEOUT:-1800}" bash -c "$vcmd") </dev/null >"$vout" 2>&1; vrc=$?
+      (( vrc == 0 )) && { rm -f "$vout"; halt done "verify passed: $vcmd"; }
+      log "verify: exit $vrc"
+      vnote=$(printf '\n\n前のラウンドの終わりにドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
+              "$vcmd" "$vrc" "$(tail -n 40 "$vout")")
+      rm -f "$vout"
+      # verify may have taken a while: check again that nothing else started meanwhile.
+      ours || { log "superseded by a newer handoff; stop"; exit 0; }
+      s=$(status)
+      case "$s" in working|idle|done) ;; *) fail "status-$s" "status=$s after verify; abort (no /clear)" ;; esac
+    fi
+    (( round > max )) && halt stopped:max-rounds "round $round > max $max"
     # No commit in 2 rounds in a row: the loop is not getting anywhere.
     head=$(git -C "$D" rev-parse HEAD 2>/dev/null) || head=""
     if [[ -n $head ]]; then
@@ -485,15 +500,8 @@ cmd_run() {
     else
       echo "$round - 0" >"$STATE/$key.loop"
     fi
-    vcmd=$(fm "$F" verify)
-    if [[ -n $vcmd && $vcmd != none ]]; then
-      log "verify: $vcmd"
-      vout=$(cd "${D:-.}" && bounded "${HERDR_HANDOFF_VERIFY_TIMEOUT:-1800}" bash -c "$vcmd" </dev/null 2>&1); vrc=$?
-      (( vrc == 0 )) && halt done "verify passed: $vcmd"
-      log "verify: exit $vrc"
-      vnote=$(printf '\n\n前のラウンドの終わりにドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
-              "$vcmd" "$vrc" "$(printf '%s\n' "$vout" | tail -n 40)")
-    fi
+  else
+    rm -f "$STATE/$key.loop"   # a plain handoff ends any loop in this terminal
   fi
 
   # 2. /clear. The SessionStart hook loads the note and touches <key>.loaded.
