@@ -114,6 +114,10 @@ goal: ...
 done_when: ...
 verify: make test # run by the driver before /clear; exit 0 = done. "none" if there is none
 waiting_on: none  # anything else stops the loop
+# optional:
+progress: gh pr list --author @me --state all --json number,state,headRefOid  # replaces HEAD
+wait_until: gh pr checks --required  # polled before /clear until it exits 0
+dirty_ok: .loop/owner-inbox.md       # paths left out of the skill's clean-tree check
 ---
 # 引継書: ...
 ```
@@ -127,8 +131,19 @@ runs) when:
 | `~/handoffs/STOP` or `~/handoffs/STOP.<terminal>` exists | `stopped:stop-file` |
 | `round` > `max` | `stopped:max-rounds` |
 | `waiting_on` is not empty / `none` | `stopped:waiting` |
-| `git HEAD` of the start directory unchanged for 2 rounds | `stopped:no-progress` |
+| `wait_until` still fails after `HERDR_HANDOFF_WAIT_MAX` seconds | `stopped:wait-timeout` |
+| no progress for 2 rounds: the `progress` command's output (a failing run counts as none) or, without `progress`, `git HEAD` of the start directory is unchanged | `stopped:no-progress` |
 | `verify` exits 0 | `done` |
+
+Checks run in that order, `wait_until` before `verify`. `wait_until` is for work that
+finishes by itself (CI, another tool's PR): the driver runs it every
+`HERDR_HANDOFF_WAIT_INTERVAL` seconds, with the label `handoff=waiting`, and a round that
+had to wait is not counted as no progress. `waiting_on` stays for what only a person can
+decide. The notify message ends with the note's `goal`, `waiting_on` and `# ` heading.
+
+`hc-handoff.sh resume <terminal> ["<answer>"]` runs a stopped loop's note again in that
+terminal: `/clear`, the same round, `waiting_on` taken as answered, and the answer added to
+the prompt.
 
 A failing `verify` (exit code and the last 40 lines of output) is appended to the next
 round's prompt. Each round sets the label `handoff.round=N/MAX`. While a terminal is in a
@@ -137,8 +152,8 @@ loop, a compaction (SessionStart `compact`) creates `~/handoffs/.state/hc-<termi
 `/clear`), and a turn ended by an API error such as a rate limit (`StopFailure`) is written
 to `hc-<terminal>.failure`, labelled `stopped:<error>` and notified. Nothing restarts it.
 
-`verify` runs outside any sandbox, from the directory `start` ran in, with
-`HERDR_HANDOFF_VERIFY_TIMEOUT`. Loop with Claude Code. Notes without front matter work as
+`verify`, `progress` and `wait_until` run with `bash -c` outside any sandbox, from the
+directory `start` ran in, each run bounded by `HERDR_HANDOFF_VERIFY_TIMEOUT`. Loop with Claude Code. Notes without front matter work as
 before.
 
 ## Failures
@@ -157,7 +172,9 @@ sent, note not loaded) is logged, labels the terminal `handoff=failed:<reason>` 
 | `HERDR_HANDOFF_MAX_WAIT` | `14400` | seconds to wait for the reply to end before giving up |
 | `HERDR_HANDOFF_SETTLE` | `0.5` | seconds between the note being loaded and the auto prompt |
 | `HERDR_HANDOFF_NOTIFY` | none | shell command run on a failure or a stopped loop; `$1` is the message |
-| `HERDR_HANDOFF_VERIFY_TIMEOUT` | `1800` | seconds for a loop note's `verify` |
+| `HERDR_HANDOFF_VERIFY_TIMEOUT` | `1800` | seconds for each run of a loop note's `verify`, `progress` or `wait_until` |
+| `HERDR_HANDOFF_WAIT_INTERVAL` | `60` | seconds between `wait_until` runs |
+| `HERDR_HANDOFF_WAIT_MAX` | `21600` | seconds to wait for `wait_until` before stopping the loop |
 
 An armed reload expires after 2 hours (24 hours for load mode in Codex / Muse Code), and is
 consumed by the first session start after `/clear`.
@@ -230,7 +247,7 @@ agent it is for; a session start in another agent in the same terminal drops it.
 ```sh
 tests/portability.sh   # lock, replace, detach, timeout, with and without flock/setsid/timeout
 tests/hook-slot.sh     # which armed handoff a hook takes
-tests/loop.sh          # loop stops, verify, failure labels and notify, compact/StopFailure hooks
+tests/loop.sh          # loop stops, verify, progress, wait_until, resume, failure labels and notify, compact/StopFailure hooks
 ```
 
 It uses a fake `hc` and runs the script with `/bin/bash` (`BASH_UNDER_TEST` overrides); it

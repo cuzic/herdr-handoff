@@ -5,6 +5,8 @@
 #   hc-handoff.sh start <load|auto> <file>   arm the reload and detach the driver; prints "launched"
 #                                            (<file> = "-": read the note from stdin, print its path)
 #   hc-handoff.sh run <terminal> <mode> <file>  the driver itself (normally started by `start`)
+#   hc-handoff.sh resume <terminal> [answer]  run a stopped loop's note again (waiting_on is
+#                                            taken as answered; the answer goes into the prompt)
 #   hc-handoff.sh session-start              SessionStart hook: after /clear, load the armed note
 #   hc-handoff.sh stop                       Stop hook: tell the driver the main reply has ended
 #   hc-handoff.sh compacted                  SessionStart hook (compact): flag a looping slot
@@ -23,8 +25,10 @@
 #
 # Loop: a note whose front matter has `round:` is a round of handoff-loop. Before /clear the
 # driver stops the loop (no /clear) on $DIR/STOP or $DIR/STOP.<terminal>, round > max, a
-# non-empty waiting_on, HEAD unchanged for 2 rounds, or a passing `verify:` command; a failing
-# verify's output goes into the next prompt.
+# non-empty waiting_on, no progress for 2 rounds, or a passing `verify:` command; a failing
+# verify's output goes into the next prompt. Progress is a new HEAD, or a new output of the
+# optional `progress:` command. An optional `wait_until:` command is run first, every
+# WAIT_INTERVAL seconds until it succeeds; a round that waited is not counted as no progress.
 #
 # Environment:
 #   HERDR_HANDOFF_DIR          where notes go (default: ~/handoffs)
@@ -33,7 +37,9 @@
 #   HERDR_HANDOFF_SETTLE       seconds to wait after the note is loaded before the auto prompt (0.5)
 #   HERDR_HANDOFF_HC_TIMEOUT   seconds allowed for each hc call made from a hook or `start` (6)
 #   HERDR_HANDOFF_NOTIFY       shell command run on a failure or a stopped loop; "$1" = the message
-#   HERDR_HANDOFF_VERIFY_TIMEOUT  seconds allowed for a loop note's verify command (1800)
+#   HERDR_HANDOFF_VERIFY_TIMEOUT  seconds allowed for each verify, progress or wait_until run (1800)
+#   HERDR_HANDOFF_WAIT_INTERVAL   seconds between wait_until runs (60)
+#   HERDR_HANDOFF_WAIT_MAX        seconds to wait for wait_until before stopping the loop (21600)
 #
 # Portability: must run with macOS's /bin/bash 3.2 and BSD userland. flock, setsid, timeout,
 # realpath and /proc are used when present and replaced when not.
@@ -116,11 +122,12 @@ report() {
 }
 
 # fm <file> <key>: a value from the note's YAML-style front matter (one line, taken as written;
-# " #" starts a comment except in verify); fails if the key is absent.
+# " #" starts a comment except in the commands verify, progress and wait_until); fails if the
+# key is absent.
 fm() {
   awk -v k="$2" 'NR == 1 { if ($0 != "---") exit; next }
     $0 == "---" { exit }
-    index($0, k ":") == 1 { v = substr($0, length(k) + 2); if (k != "verify") sub(/[ \t]+#.*$/, "", v)
+    index($0, k ":") == 1 { v = substr($0, length(k) + 2); if (k != "verify" && k != "progress" && k != "wait_until") sub(/[ \t]+#.*$/, "", v)
       sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; f = 1; exit }
     END { exit !f }' "$1"
 }
@@ -416,7 +423,7 @@ cmd_start() {
 
   # Arm the SessionStart hook. Works even without hc (manual /clear).
   printf '%s\n%s\n%s\n%s\n%s\n' "$mode" "$f" 120 "" "$dir" >"$STATE/$key.pending"
-  rm -f "$STATE/$key.loaded" "$STATE/$key.stopped"
+  rm -f "$STATE/$key.loaded" "$STATE/$key.stopped" "$STATE/$key.halted" "$STATE/$key.answer"
 
   if [[ -z $t ]] || ! command -v hc >/dev/null || ! command -v jq >/dev/null; then
     log "start: armed without a driver (no hc terminal found): $f"
@@ -495,8 +502,22 @@ cmd_run() {
   disarm() { ours && rm -f "$STATE/$key.pending"; }
   # fail <reason> <log message>: give up on this handoff and say so.
   fail() { log "$2"; disarm; rm -f "$STATE/$key.loop"; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
-  # halt <label> <message>: end the loop here, without /clear.
-  halt() { log "loop stopped: $2"; disarm; rm -f "$STATE/$key.loop"; report "$T" "$1" "loop stopped: $2 ($F)"; exit 0; }
+  # halt <label> <message>: end the loop here, without /clear; `resume` can run the note again.
+  halt() {
+    log "loop stopped: $2"; disarm; rm -f "$STATE/$key.loop"
+    printf '%s\n%s\n' "$F" "$D" >"$STATE/$key.halted"
+    report "$T" "$1" "loop stopped: $2 ($F) goal: $(fm "$F" goal); waiting_on: $(fm "$F" waiting_on); last: $(grep -m1 '^# ' "$F" | sed 's/^# //')"
+    exit 0
+  }
+  stop_file() { [[ -e $DIR/STOP || -e $DIR/STOP.$T ]] && halt stopped:stop-file "STOP file ($DIR/STOP or $DIR/STOP.$T)"; return 0; }
+  # A loop command, run in the start directory; its output goes to $vout.
+  loopcmd() { (cd "${D:-.}" && bounded "${HERDR_HANDOFF_VERIFY_TIMEOUT:-1800}" bash -c "$1") </dev/null >"$vout" 2>&1; }
+  # After a long command: check again that nothing else started meanwhile.
+  recheck() {
+    ours || { log "superseded by a newer handoff; stop"; exit 0; }
+    s=$(status)
+    case "$s" in working|idle|done) ;; *) fail "status-$s" "status=$s after $1; abort (no /clear)" ;; esac
+  }
   # arm <expiry-minutes>: (re-)write the slot the SessionStart hook consumes.
   local D; D=$(sed -n 5p "$STATE/$key.pending" 2>/dev/null)
   arm() { printf '%s\n%s\n%s\n%s\n%s\n' "$mode" "$F" "$1" "$app" "$D" >"$STATE/$key.pending"; }
@@ -555,34 +576,61 @@ cmd_run() {
   fi
 
   # Loop: decide here, outside the agent, whether another round runs.
-  local round="" max vcmd vrc vout="$STATE/$key.verify" vnote="" head
+  local round="" max vcmd wcmd pcmd vrc vout="$STATE/$key.verify" vnote="" head waited=0 pfail=0 answer
   if round=$(fm "$F" round); then
     round=$((10#$round)) max=$((10#$(fm "$F" max)))   # base 10: "08" is not octal
-    [[ -e $DIR/STOP || -e $DIR/STOP.$T ]] && halt stopped:stop-file "STOP file ($DIR/STOP or $DIR/STOP.$T)"
-    case "$(fm "$F" waiting_on)" in ""|none|null|"~"|-|なし) ;; *) halt stopped:waiting "waiting_on: $(fm "$F" waiting_on)" ;; esac
+    stop_file
+    # Resumed by `resume`: waiting_on is answered.
+    if [[ -f "$STATE/$key.answer" ]]; then
+      answer=$(cat "$STATE/$key.answer"); rm -f "$STATE/$key.answer"
+      vnote=$(printf '\n\nこのループは waiting_on（%s）で止まっていて、オーナーの指示で再開しました。オーナーの回答: %s\n次の引継書の waiting_on は、回答で片付いていれば none にしてください。' \
+              "$(fm "$F" waiting_on)" "${answer:-（なし）}")
+    else
+      case "$(fm "$F" waiting_on)" in ""|none|null|"~"|-|なし) ;; *) halt stopped:waiting "waiting_on: $(fm "$F" waiting_on)" ;; esac
+    fi
+    # External work (CI, another tool's PR): wait for it rather than stop.
+    wcmd=$(fm "$F" wait_until) || wcmd=""
+    if [[ -n $wcmd && $wcmd != none ]]; then
+      local wend=$(( $(date +%s) + ${HERDR_HANDOFF_WAIT_MAX:-21600} ))
+      until loopcmd "$wcmd"; do
+        (( waited )) || { log "wait_until: waiting for: $wcmd"; hcq label "$T" handoff=waiting >/dev/null; }
+        waited=1
+        (( $(date +%s) < wend )) || halt stopped:wait-timeout "wait_until not met in ${HERDR_HANDOFF_WAIT_MAX:-21600}s: $wcmd"
+        sleep "${HERDR_HANDOFF_WAIT_INTERVAL:-60}"
+        stop_file
+        ours || { log "superseded by a newer handoff; stop"; exit 0; }
+      done
+      (( waited )) && { log "wait_until: met"; hcq label "$T" handoff= >/dev/null; recheck wait_until; }
+    fi
     vcmd=$(fm "$F" verify)
     if [[ -n $vcmd && $vcmd != none ]]; then
       log "verify: $vcmd"
       # To a file, not $(...): processes verify leaves behind must not hold the driver.
-      (cd "${D:-.}" && bounded "${HERDR_HANDOFF_VERIFY_TIMEOUT:-1800}" bash -c "$vcmd") </dev/null >"$vout" 2>&1; vrc=$?
+      loopcmd "$vcmd"; vrc=$?
       (( vrc == 0 )) && { rm -f "$vout"; halt done "verify passed: $vcmd"; }
       log "verify: exit $vrc"
-      vnote=$(printf '\n\n前のラウンドの終わりにドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
+      vnote+=$(printf '\n\n前のラウンドの終わりにドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
               "$vcmd" "$vrc" "$(tail -n 40 "$vout")")
-      rm -f "$vout"
-      # verify may have taken a while: check again that nothing else started meanwhile.
-      ours || { log "superseded by a newer handoff; stop"; exit 0; }
-      s=$(status)
-      case "$s" in working|idle|done) ;; *) fail "status-$s" "status=$s after verify; abort (no /clear)" ;; esac
+      recheck verify
     fi
     (( round > max )) && halt stopped:max-rounds "round $round > max $max"
-    # No commit in 2 rounds in a row: the loop is not getting anywhere.
-    head=$(git -C "$D" rev-parse HEAD 2>/dev/null) || head=""
-    if [[ -n $head ]]; then
+    # No progress in 2 rounds in a row: the loop is not getting anywhere. Progress is a new
+    # output of the progress command (a failing one counts as none), else a new HEAD.
+    pcmd=$(fm "$F" progress) || pcmd=""
+    if [[ -n $pcmd && $pcmd != none ]]; then
+      if loopcmd "$pcmd"; then head=p$(cksum <"$vout" | tr ' ' -)
+      else log "progress: exit $?; counted as no progress"; pfail=1 head=""; fi
+    else
+      pcmd="" head=$(git -C "$D" rev-parse HEAD 2>/dev/null) || head=""
+    fi
+    rm -f "$vout"
+    if [[ -n $head ]] || (( pfail )); then
       local pr=0 ph="" same=0
       [[ -f "$STATE/$key.loop" ]] && read -r pr ph same <"$STATE/$key.loop"
-      if [[ $pr =~ ^[0-9]+$ ]] && (( round > pr )) && [[ $head == "$ph" ]]; then same=$((same + 1)); else same=0; fi
-      (( same >= 2 )) && halt stopped:no-progress "HEAD $head unchanged for 2 rounds"
+      (( pfail )) && head=${ph:--}
+      if ! [[ $pr =~ ^[0-9]+$ ]] || (( round <= pr )) || [[ $head != "$ph" ]]; then same=0
+      elif (( ! waited )); then same=$((same + 1)); fi
+      (( same >= 2 )) && halt stopped:no-progress "${pcmd:+progress ($pcmd) }${pcmd:-HEAD $head} unchanged for 2 rounds"
       echo "$round $head $same" >"$STATE/$key.loop"
     else
       echo "$round - 0" >"$STATE/$key.loop"
@@ -705,6 +753,22 @@ cmd_run() {
 }
 
 # Stop hook: the main reply has ended. Signal the driver if a reload is armed here.
+# Run the note of a loop that stopped (waiting_on, STOP, ...) again in terminal $1: same note,
+# same round, waiting_on taken as answered by $2 (added to the prompt).
+cmd_resume() {
+  local t="${1:?usage: resume <terminal> [answer]}" key="hc-$1" f d
+  [[ -f "$STATE/$key.halted" ]] || die "no stopped loop in terminal $t"
+  { read -r f; read -r d; } <"$STATE/$key.halted"
+  [[ -s $f ]] || die "note missing: $f"
+  have hc && have jq || die "resume needs hc and jq"
+  lock_held "$key" && die "a handoff driver is already running in $t"
+  rm -f "$STATE/$key.halted" "$STATE/$key.loaded" "$STATE/$key.stopped"
+  printf '%s\n' "${2:-}" >"$STATE/$key.answer"
+  printf '%s\n%s\n%s\n%s\n%s\n' auto "$f" 120 "" "$d" >"$STATE/$key.pending"
+  (cd "${d:-.}" && detach "$0" run "$t" auto "$f") || die "failed to detach"
+  echo launched
+}
+
 cmd_stop() {
   local input key; input=$(cat)
   key=$(hook_slot "$input")
@@ -783,7 +847,8 @@ case "${1:-}" in
   run)   shift; cmd_run "$@" ;;
   session-start) shift; cmd_session_start "$@" ;;
   stop)  shift; cmd_stop "$@" ;;
+  resume) shift; cmd_resume "$@" ;;
   compacted) shift; cmd_compacted "$@" ;;
   stop-failure) shift; cmd_stop_failure "$@" ;;
-  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
