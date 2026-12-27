@@ -438,33 +438,49 @@ cmd_run() {
 
   status() { hc get "$T" --json 2>/dev/null | jq -r '.status.state // "none"'; }
   turn() { hc get "$T" --json 2>/dev/null | jq -r '.turn // 0'; }
-  # The input box as hc reads it: from the last line starting with the prompt mark (❯ for
-  # Claude Code and Muse Code, › for Codex) to the rule or blank line under it. Empty when
-  # no prompt line is on screen (a dialog, a menu that hides it).
+  # The input box as hc reads it: a line starting with the prompt mark (❯ Claude Code and
+  # Muse Code, › Codex) down to the rule or blank line under it. Past messages in the
+  # transcript start with the same mark, so only the box itself counts: under a rule (Claude
+  # Code, Muse Code) or, for Codex, ending at most 3 lines above the bottom of the screen.
+  # Empty when there is no such box (a dialog or menu hides it).
   input_box() {
-    hc read "$T" 2>/dev/null | awk '/^(❯|›)/ { buf = ""; on = 1 }
-      on { if ($0 ~ /^[ \t]*$/ || index($0, "────────") == 1) { on = 0; next } buf = buf $0 "\n" }
-      END { printf "%s", buf }'
+    hc read "$T" 2>/dev/null | awk '
+      { line[NR] = $0 }
+      END {
+        last = NR; while (last > 0 && line[last] ~ /^[ \t]*$/) last--
+        for (i = 1; i <= last; i++) {
+          if (line[i] !~ /^(❯|›)/) continue
+          buf = ""; e = i
+          for (k = i; k <= last; k++) {
+            if (line[k] ~ /^[ \t]*$/ || index(line[k], "────────") == 1) break
+            buf = buf line[k] "\n"; e = k
+          }
+          if ((i > 1 && index(line[i-1], "────────") == 1) || (line[i] ~ /^›/ && last - e <= 3)) found = buf
+        }
+        printf "%s", found
+      }'
   }
-  # clear_input [noesc]: empty the input box, leaving its emptied look in EMPTY_BOX.
+  # clear_input [noesc]: empty the input box.
   # Keys checked in Claude Code, Codex and Muse Code: ctrl+u, ctrl+k, backspace and delete
   # remove a line and join the next, whatever the cursor's place, and do nothing in an empty
   # box; one esc closes a slash-command menu and does nothing in an empty box. Not ctrl+c
   # (quits Codex when empty) and never two esc (Claude Code's rewind menu). A grey suggestion
   # or placeholder cannot be told from text, so "empty" is: another round changes nothing.
-  local CLEAR_KEYS=() EMPTY_BOX=""
+  local CLEAR_KEYS=()
   for n in 1 2 3 4 5 6 7 8; do CLEAR_KEYS+=(ctrl+u ctrl+k backspace delete); done
   clear_input() {
     local prev cur n
-    # esc interrupts a running turn: only when the agent is not working.
-    [[ ${1:-} == noesc || $(status) == working ]] || { hcq keys "$T" esc >/dev/null; sleep 0.3; }
+    # esc would interrupt a turn or answer a dialog: only when the agent is idle or done.
+    if [[ ${1:-} != noesc ]]; then
+      case "$(status)" in idle|done) hcq keys "$T" esc >/dev/null; sleep 0.3 ;; esac
+    fi
     prev=$(input_box)
     for n in 1 2 3 4 5 6; do
       [[ -n $prev ]] || return 1
       hcq keys "$T" "${CLEAR_KEYS[@]}" >/dev/null || return 1
       sleep 0.3
       cur=$(input_box)
-      [[ $cur == "$prev" ]] && { EMPTY_BOX=$cur; return 0; }
+      [[ $cur == "$prev" ]] && return 0
       prev=$cur
     done
     return 1
@@ -652,14 +668,19 @@ cmd_run() {
   # Keep the arm on these failures: the next prompt typed by hand still loads the note.
   fail_keep() { log "$2"; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
   clear_input || fail_keep clear-input "input box could not be emptied; auto prompt not sent"
-  local t0 tries=0 out; t0=$(turn)
+  local t0 tries=0 out head; t0=$(turn)
+  new_turn() { local n; n=$(turn); [[ $n =~ ^[0-9]+$ && $t0 =~ ^[0-9]+$ ]] && (( n > t0 )); }
+  # Still in the box: the prompt's first characters, or the chip a long paste becomes.
+  head=${prompt:0:24}
+  in_box() { local b; b=$(input_box); [[ $b == *"$head"* || $b == *"[Pasted"* ]]; }
   out=$(hc send "$T" "$prompt$vnote" --json 2>/dev/null) || fail_keep send-prompt "send auto prompt failed"
-  # hc saw the turn start, or a new turn: it went in. Otherwise text left in the box gets an
-  # Enter, then one more clean send. An empty box is taken as sent (never sent twice).
-  while [[ $(jq -r '.started // empty' <<<"$out" 2>/dev/null) != true ]] && (( $(turn) <= t0 )); do
+  # hc saw the turn start, or a new turn: it went in. Otherwise, if the prompt is still in
+  # the box, Enter, then one more clean send. Not in the box is taken as sent: a prompt is
+  # never sent twice.
+  while [[ $(jq -r '.started // empty' <<<"$out" 2>/dev/null) != true ]] && ! new_turn; do
     sleep 1
-    (( $(turn) > t0 )) && break
-    [[ $(input_box) == "$EMPTY_BOX" ]] && { log "no new turn seen, input box empty: taken as sent"; break; }
+    new_turn && break
+    in_box || { log "no new turn seen, prompt not in the input box: taken as sent"; break; }
     case $((++tries)) in
       1) log "auto prompt still in the input box; pressing Enter"; hcq keys "$T" enter >/dev/null ;;
       2) log "auto prompt still in the input box; emptying it and sending again"

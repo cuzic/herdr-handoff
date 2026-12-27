@@ -75,7 +75,7 @@ case "$1" in
     printf '{"status":{"state":"%s","app":"claude-code"},"agent":"claude-code","pid":%s,"turn":%s}\n' \
       "$(cat "$FAKE/status")" "$pid" "$(grep -c "" "$FAKE/sent")" ;;
   send) printf '%s\n' "$3" >>"$FAKE/sent" ;;
-  read) printf '\xe2\x9d\xaf \n' ;;
+  read) printf '────────────\n\xe2\x9d\xaf \n────────────\n' ;;
   ls) echo '{"terminals":[]}' ;;
 esac
 EOF

@@ -15,7 +15,8 @@ inc() { echo \$(( \$(cat "\$N" 2>/dev/null || echo 0) + 1 )) >"\$N"; }
 case \$1 in
   get) printf '{"status":{"state":"%s","app":"claude-code"},"agent":"claude-code","pid":999999999,"turn":%s}\n' \
          "\$(cat "$F/status")" "\$(cat "\$N" 2>/dev/null || echo 0)" ;;
-  read) [[ -e "$F/noprompt" ]] || printf 'header\n\xe2\x9d\xaf %s\n────────────\nfooter\n' "\$(cat "\$B" 2>/dev/null)" ;;
+  read) printf '\xe2\x9d\xaf an old message /clear\n\n'
+        [[ -e "$F/noprompt" ]] || printf '────────────\n\xe2\x9d\xaf %s\n────────────\nfooter\n' "\$(cat "\$B" 2>/dev/null)" ;;
   keys) shift 2; printf '%s\n' "\$*" >>"$F/keys"
         for k; do case \$k in
           ctrl+u) : >"\$B" ;;
