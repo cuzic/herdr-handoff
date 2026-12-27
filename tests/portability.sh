@@ -16,7 +16,7 @@ set -uo pipefail
 
 SCRIPT="$(cd "$(dirname "$0")/.." && pwd -P)/scripts/hc-handoff.sh"
 BASH_UT="${BASH_UNDER_TEST:-/bin/bash}"
-COMMON="true env cat sed grep head tail tr cut cksum ps date sleep mkdir rmdir rm touch basename dirname find seq jq"
+COMMON="true env awk cat sed grep head tail tr cut cksum ps date sleep mkdir rmdir rm touch basename dirname find seq jq"
 WORK=$(mktemp -d) || exit 1
 WORK=$(cd "$WORK" && pwd -P)
 ORIG_PATH=$PATH

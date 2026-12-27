@@ -7,6 +7,8 @@
 #   hc-handoff.sh run <terminal> <mode> <file>  the driver itself (normally started by `start`)
 #   hc-handoff.sh session-start              SessionStart hook: after /clear, load the armed note
 #   hc-handoff.sh stop                       Stop hook: tell the driver the main reply has ended
+#   hc-handoff.sh compacted                  SessionStart hook (compact): flag a looping slot
+#   hc-handoff.sh stop-failure               StopFailure hook: record and report an API error
 #
 # Modes:
 #   load  /clear, then the SessionStart hook puts the note into the new context. Nothing else.
@@ -16,6 +18,12 @@
 # they survive /clear), checks the note, and sends /clear. It never
 # sends /clear if the terminal is blocked, errored, or the note is missing. After /clear it
 # waits for the hook's "loaded" signal (not for a turn to end) before sending anything.
+# A failure labels the terminal handoff=failed:<reason> and runs HERDR_HANDOFF_NOTIFY.
+#
+# Loop: a note whose front matter has `round:` is a round of handoff-loop. Before /clear the
+# driver stops the loop (no /clear) on $DIR/STOP or $DIR/STOP.<terminal>, round > max, a
+# non-empty waiting_on, HEAD unchanged for 2 rounds, or a passing `verify:` command; a failing
+# verify's output goes into the next prompt.
 #
 # Environment:
 #   HERDR_HANDOFF_DIR          where notes go (default: ~/handoffs)
@@ -23,6 +31,8 @@
 #   HERDR_HANDOFF_MAX_WAIT     seconds to wait for the reply to end before giving up (14400)
 #   HERDR_HANDOFF_SETTLE       seconds to wait after the note is loaded before the auto prompt (0.5)
 #   HERDR_HANDOFF_HC_TIMEOUT   seconds allowed for each hc call made from a hook or `start` (6)
+#   HERDR_HANDOFF_NOTIFY       shell command run on a failure or a stopped loop; "$1" = the message
+#   HERDR_HANDOFF_VERIFY_TIMEOUT  seconds allowed for a loop note's verify command (1800)
 #
 # Portability: must run with macOS's /bin/bash 3.2 and BSD userland. flock, setsid, timeout,
 # realpath and /proc are used when present and replaced when not.
@@ -65,7 +75,9 @@ DIR="${HERDR_HANDOFF_DIR:-$HOME/handoffs}"
 STATE="$DIR/.state"
 LOG="$DIR/.hc-handoff.log"
 PROC="${HERDR_HANDOFF_PROC:-/proc}"   # overridden only by tests
-DEFAULT_AUTO_PROMPT='引継書 {file} の内容はコンテキストに読み込み済みです。まず実際のファイル・git・プロセスの状態を確認して引継書と食い違いがないか確かめ、引継書・ユーザーの制約・メモリを踏まえて最適と思われるゴールを自分で設定し、ゴールと完了条件を 3 行以内で宣言してから、確認待ちをせずに自律的に実行してください。不可逆な操作や外部への公開（push・マージ・投稿・削除など）は、引継書かメモリで許可されているもの以外は実行前に確認してください。'
+DEFAULT_AUTO_PROMPT='引継書 {file} がコンテキストに読み込まれていなければ、まず {file} を読んでください。そのうえで、実際のファイル・git・プロセスの状態を確認して引継書と食い違いがないか確かめ、引継書・ユーザーの制約・メモリを踏まえて最適と思われるゴールを自分で設定し、ゴールと完了条件を 3 行以内で宣言してから、確認待ちをせずに自律的に実行してください。不可逆な操作や外部への公開（push・マージ・投稿・削除など）は、引継書かメモリで許可されているもの以外は実行前に確認してください。'
+DEFAULT_LOOP_PROMPT='handoff-loop のラウンド {round}/{max} です。引継書 {file} がコンテキストに読み込まれていなければ、まず {file} を読んでください。実際のファイル・git・プロセスの状態を確認して引継書と食い違いがないか確かめ、引継書の goal と題材の優先順位から、このラウンドでやる題材を 3 行以内で宣言し、確認待ちをせずに実行してください。各題材の区切り（コミット・テスト・レビュー対応が済んだ時点）ごとに、次のどれかに当てはまれば herdr-handoff:handoff-loop スキルを呼んでください: (1) {compacted} がある (2) このラウンドで題材を 2 件終えた (3) 次の題材の種類が今までと大きく違う。当てはまらなければ次の題材に進んでください。不可逆な操作や外部への公開（push・マージ・投稿・削除など）は、引継書かメモリで許可されているもの以外は実行前に確認してください。'
+LOOP_KEYS="round max goal done_when verify waiting_on"
 
 die() { echo "hc-handoff: $*" >&2; exit 1; }
 log() { mkdir -p "$DIR"; printf '%s [%s] %s\n' "$(date '+%F %T')" "${LOGTAG:-?}" "$*" >>"$LOG"; }
@@ -92,6 +104,28 @@ bounded() {
 
 # hc as an outside controller, bounded so a slow hc cannot stall a hook.
 hcq() { bounded "${HERDR_HANDOFF_HC_TIMEOUT:-6}" env -u HC_TERMINAL_ID -u HC_SCOPE hc "$@" 2>/dev/null; }
+
+# report <terminal> <label> <message>: label the terminal handoff=<label> and run the notify
+# command, so a failure is seen without anyone reading the log.
+report() {
+  [[ -n $1 ]] && have hc && hcq label "$1" "handoff=$2" >/dev/null
+  [[ -n ${HERDR_HANDOFF_NOTIFY:-} ]] &&
+    bounded 30 sh -c "$HERDR_HANDOFF_NOTIFY" hc-handoff "hc-handoff ${1:-?}: $3" </dev/null >/dev/null 2>&1
+  return 0
+}
+
+# fm <file> <key>: a value from the note's YAML-style front matter (one line, taken as written;
+# " #" starts a comment except in verify); fails if the key is absent.
+fm() {
+  awk -v k="$2" 'NR == 1 { if ($0 != "---") exit; next }
+    $0 == "---" { exit }
+    index($0, k ":") == 1 { v = substr($0, length(k) + 2); if (k != "verify") sub(/[ \t]+#.*$/, "", v)
+      sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v; f = 1; exit }
+    END { exit !f }' "$1"
+}
+
+# The keys a loop note lacks (empty output: complete).
+fm_missing() { local k; for k in $LOOP_KEYS; do fm "$1" "$k" >/dev/null || printf '%s ' "$k"; done; }
 
 # One driver per slot: flock where there is one, else a directory holding a file named by
 # the owner's pid. mkdir is atomic; a dead owner's lock is reclaimed. Reclaiming removes only
@@ -288,11 +322,15 @@ slot_key() {
 
 # The slot a hook acts on; $1 = the hook's JSON input. Prints nothing when no handoff is
 # armed for this directory, which is the common case and costs no hc call.
+hook_cwd() {
+  local cwd; cwd=$(jq -r '.cwd // empty' 2>/dev/null <<<"$1")
+  [[ -n $cwd ]] || cwd=$PWD
+  cd "$cwd" 2>/dev/null && pwd -P || printf '%s' "$PWD"
+}
+
 hook_slot() {
   local cwd p d ttl key armed=() terms=() far=() t=""
-  cwd=$(jq -r '.cwd // empty' 2>/dev/null <<<"$1")
-  [[ -n $cwd ]] || cwd=$PWD
-  cwd=$(cd "$cwd" 2>/dev/null && pwd -P) || cwd=$PWD
+  cwd=$(hook_cwd "$1")
   for p in "$STATE"/*.pending; do
     [[ -f $p ]] || continue
     { read -r _; read -r _; read -r ttl; read -r _; read -r d; } <"$p"
@@ -323,6 +361,16 @@ hook_slot() {
   return 0
 }
 
+# The looping slot a hook runs in ($1 = the hook's JSON input), or nothing. Calls hc only
+# while some terminal is in a loop.
+loop_slot() {
+  local p t terms=()
+  for p in "$STATE"/hc-*.loop; do [[ -f $p ]] && terms+=("$(basename "$p" .loop)"); done
+  (( ${#terms[@]} )) || return 0
+  t=$(hc_terminal "$(hook_cwd "$1")" "${terms[@]#hc-}")
+  [[ -n $t && -f "$STATE/hc-$t.loop" ]] && printf 'hc-%s' "$t"
+}
+
 cmd_path() {
   mkdir -p "$DIR" || die "cannot create $DIR"
   local base n=1 f
@@ -344,6 +392,11 @@ cmd_start() {
   fi
   [[ -s "$f" ]] || die "handoff file is missing or empty: $f"
   grep -q '^[[:space:]]*# ' "$f" || die "handoff file has no '# ' heading: $f"
+  if fm "$f" round >/dev/null; then
+    local miss; miss=$(fm_missing "$f")
+    [[ -z $miss ]] || die "loop note's front matter lacks: $miss($f)"
+    [[ $(fm "$f" round) =~ ^[0-9]+$ && $(fm "$f" max) =~ ^[0-9]+$ ]] || die "round and max must be numbers: $f"
+  fi
   f=$(abspath "$f")
   mkdir -p "$STATE" || die "cannot create $STATE"
   local dir t key; dir=$(pwd -P); t=$(hc_terminal "$dir"); key=$(slot_key "$t" "$dir")
@@ -362,6 +415,8 @@ cmd_start() {
   rm -f "$STATE/$key.loaded" "$STATE/$key.stopped"
 
   if [[ -z $t ]] || ! command -v hc >/dev/null || ! command -v jq >/dev/null; then
+    log "start: armed without a driver (no hc terminal found): $f"
+    report "$t" armed-no-hc "no driver; /clear by hand to load $f"
     echo "armed (no hc): run /clear yourself; the note will be loaded"
     return 0
   fi
@@ -384,6 +439,10 @@ cmd_run() {
   # Only touch the slot while it still holds our note (a newer handoff replaces it).
   ours() { [[ $(sed -n 2p "$STATE/$key.pending" 2>/dev/null) == "$F" ]]; }
   disarm() { ours && rm -f "$STATE/$key.pending"; }
+  # fail <reason> <log message>: give up on this handoff and say so.
+  fail() { log "$2"; disarm; rm -f "$STATE/$key.loop"; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
+  # halt <label> <message>: end the loop here, without /clear.
+  halt() { log "loop stopped: $2"; disarm; rm -f "$STATE/$key.loop"; report "$T" "$1" "loop stopped: $2 ($F)"; exit 0; }
   # arm <expiry-minutes>: (re-)write the slot the SessionStart hook consumes.
   local D; D=$(sed -n 5p "$STATE/$key.pending" 2>/dev/null)
   arm() { printf '%s\n%s\n%s\n%s\n%s\n' "$mode" "$F" "$1" "$app" "$D" >"$STATE/$key.pending"; }
@@ -399,6 +458,7 @@ cmd_run() {
   [[ $app == claude-code ]] && lazy=0
 
   log "start mode=$mode app=${app:-?} file=$F"
+  hcq label "$T" handoff= >/dev/null   # clear an earlier failure
 
   # 1. Wait until the /handoff reply ends. The Stop hook touches <key>.stopped when the main
   #    reply ends, even while background agents/shells keep the terminal "working"; those
@@ -409,7 +469,7 @@ cmd_run() {
   local deadline=$(( t0 + ${HERDR_HANDOFF_MAX_WAIT:-14400} )) s i=0
   fresh() { (( $(date +%s) - t0 < 15 )); }
   while :; do
-    (( $(date +%s) < deadline )) || { log "timeout waiting for turn end; abort"; disarm; exit 1; }
+    (( $(date +%s) < deadline )) || fail timeout "timeout waiting for turn end; abort"
     if [[ -e "$STATE/$key.stopped" ]]; then
       rm -f "$STATE/$key.stopped"
       s=$(status)
@@ -420,16 +480,16 @@ cmd_run() {
       done
       case "$s" in
         working|idle|done) log "reply ended (Stop hook, status=$s)"; sleep 0.5; break ;;
-        *) log "status=$s; abort (no /clear)"; disarm; exit 1 ;;
+        *) fail "status-$s" "status=$s; abort (no /clear)" ;;
       esac
     fi
     if (( i++ % 10 == 0 )); then   # hc every ~2s; the Stop signal every 0.2s
       s=$(status)
       case "$s" in
         working) ;;
-        blocked) fresh || { log "status=$s; abort (no /clear)"; disarm; exit 1; } ;;
+        blocked) fresh || fail blocked "status=$s; abort (no /clear)" ;;
         idle|done) sleep 2; [[ $(status) == "$s" ]] && { log "reply ended (status=$s)"; break; } ;;
-        *) log "status=$s; abort (no /clear)"; disarm; exit 1 ;;
+        *) fail "status-$s" "status=$s; abort (no /clear)" ;;
       esac
     fi
     sleep 0.2
@@ -437,7 +497,44 @@ cmd_run() {
 
   ours || { log "superseded by a newer handoff; stop"; exit 0; }
   if [[ ! -s "$F" ]] || ! grep -q '^[[:space:]]*# ' "$F"; then
-    log "note missing/empty/no heading; abort (no /clear)"; disarm; exit 1
+    fail note "note missing/empty/no heading; abort (no /clear)"
+  fi
+
+  # Loop: decide here, outside the agent, whether another round runs.
+  local round="" max vcmd vrc vout="$STATE/$key.verify" vnote="" head
+  if round=$(fm "$F" round); then
+    round=$((10#$round)) max=$((10#$(fm "$F" max)))   # base 10: "08" is not octal
+    [[ -e $DIR/STOP || -e $DIR/STOP.$T ]] && halt stopped:stop-file "STOP file ($DIR/STOP or $DIR/STOP.$T)"
+    case "$(fm "$F" waiting_on)" in ""|none|null|"~"|-|なし) ;; *) halt stopped:waiting "waiting_on: $(fm "$F" waiting_on)" ;; esac
+    vcmd=$(fm "$F" verify)
+    if [[ -n $vcmd && $vcmd != none ]]; then
+      log "verify: $vcmd"
+      # To a file, not $(...): processes verify leaves behind must not hold the driver.
+      (cd "${D:-.}" && bounded "${HERDR_HANDOFF_VERIFY_TIMEOUT:-1800}" bash -c "$vcmd") </dev/null >"$vout" 2>&1; vrc=$?
+      (( vrc == 0 )) && { rm -f "$vout"; halt done "verify passed: $vcmd"; }
+      log "verify: exit $vrc"
+      vnote=$(printf '\n\n前のラウンドの終わりにドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
+              "$vcmd" "$vrc" "$(tail -n 40 "$vout")")
+      rm -f "$vout"
+      # verify may have taken a while: check again that nothing else started meanwhile.
+      ours || { log "superseded by a newer handoff; stop"; exit 0; }
+      s=$(status)
+      case "$s" in working|idle|done) ;; *) fail "status-$s" "status=$s after verify; abort (no /clear)" ;; esac
+    fi
+    (( round > max )) && halt stopped:max-rounds "round $round > max $max"
+    # No commit in 2 rounds in a row: the loop is not getting anywhere.
+    head=$(git -C "$D" rev-parse HEAD 2>/dev/null) || head=""
+    if [[ -n $head ]]; then
+      local pr=0 ph="" same=0
+      [[ -f "$STATE/$key.loop" ]] && read -r pr ph same <"$STATE/$key.loop"
+      if [[ $pr =~ ^[0-9]+$ ]] && (( round > pr )) && [[ $head == "$ph" ]]; then same=$((same + 1)); else same=0; fi
+      (( same >= 2 )) && halt stopped:no-progress "HEAD $head unchanged for 2 rounds"
+      echo "$round $head $same" >"$STATE/$key.loop"
+    else
+      echo "$round - 0" >"$STATE/$key.loop"
+    fi
+  else
+    rm -f "$STATE/$key.loop"   # a plain handoff ends any loop in this terminal
   fi
 
   # 2. /clear. The SessionStart hook loads the note and touches <key>.loaded.
@@ -445,6 +542,7 @@ cmd_run() {
   #    Lazy agents in load mode consume it with the user's next prompt: keep it for a day.
   if (( lazy )) && [[ $mode == load ]]; then arm 1440; else arm 120; fi
   # hc send waits (~5s) for a turn to start, and /clear never starts one: don't block on it.
+  rm -f "$STATE/$key.compacted"
   hc send "$T" "/clear" >/dev/null 2>&1 &
   local sender=$!
   log "sent /clear"
@@ -453,7 +551,7 @@ cmd_run() {
     # The hook fires with the next prompt. Make sure /clear went through first.
     for i in $(seq 1 100); do kill -0 "$sender" 2>/dev/null || break; sleep 0.1; done
     if ! kill -0 "$sender" 2>/dev/null && ! wait "$sender"; then
-      log "send /clear failed"; disarm; exit 1
+      fail send-clear "send /clear failed"
     fi
     [[ $mode == auto ]] || { log "load mode; the note loads with the next prompt; done"; exit 0; }
     sleep "${HERDR_HANDOFF_SETTLE:-0.5}"
@@ -462,12 +560,12 @@ cmd_run() {
     for i in $(seq 1 600); do
       [[ -e "$STATE/$key.loaded" ]] && break
       if (( i % 10 == 0 )) && ! kill -0 "$sender" 2>/dev/null && ! wait "$sender"; then
-        log "send /clear failed"; disarm; exit 1
+        fail send-clear "send /clear failed"
       fi
       sleep 0.1
     done
     if [[ ! -e "$STATE/$key.loaded" ]]; then
-      log "note was not loaded within 60s (hook missing?); stop"; disarm; exit 1
+      fail not-loaded "note was not loaded within 60s (hook missing?); stop"
     fi
     rm -f "$STATE/$key.loaded"
     log "note loaded"
@@ -476,17 +574,32 @@ cmd_run() {
     sleep "${HERDR_HANDOFF_SETTLE:-0.5}"
   fi
 
-  # The agent may still report the /clear (or a hook) as working for a moment.
+  # Codex and Muse Code may still report the /clear (or a hook) as working for a moment.
+  # Claude Code stays working while background agents run, and takes a prompt anyway.
   s=$(status)
-  for i in $(seq 1 150); do [[ $s == working ]] || break; sleep 0.2; s=$(status); done
-  case "$s" in idle|done) ;; *) log "status=$s after /clear; auto prompt not sent"; disarm; exit 1 ;; esac
+  if (( lazy )); then
+    for i in $(seq 1 150); do [[ $s == working ]] || break; sleep 0.2; s=$(status); done
+  fi
+  case "$s" in
+    idle|done) ;;
+    working) (( lazy )) && fail "status-$s" "status=$s after /clear; auto prompt not sent" ;;
+    *) fail "status-$s" "status=$s after /clear; auto prompt not sent" ;;
+  esac
   local prompt="${HERDR_HANDOFF_AUTO_PROMPT:-$DEFAULT_AUTO_PROMPT}"
-  hc send "$T" "${prompt//\{file\}/$F}" >/dev/null 2>&1 || { log "send auto prompt failed"; exit 1; }
+  [[ -n $round && -z ${HERDR_HANDOFF_AUTO_PROMPT:-} ]] && prompt=$DEFAULT_LOOP_PROMPT
+  prompt=${prompt//\{file\}/$F}
+  prompt=${prompt//\{round\}/$round}
+  prompt=${prompt//\{max\}/${max:-}}
+  prompt=${prompt//\{compacted\}/$STATE/$key.compacted}
+  if ! hc send "$T" "$prompt$vnote" >/dev/null 2>&1; then
+    log "send auto prompt failed"; report "$T" failed:send-prompt "send auto prompt failed ($F)"; exit 1
+  fi
   log "sent auto prompt"
+  [[ -n $round ]] && hcq label "$T" "handoff.round=$round/$max" >/dev/null
   if (( lazy )); then
     for i in $(seq 1 300); do [[ -e "$STATE/$key.loaded" ]] && break; sleep 0.2; done
     if [[ -e "$STATE/$key.loaded" ]]; then rm -f "$STATE/$key.loaded"; log "note loaded; done"
-    else log "note was not loaded with the auto prompt (hook missing?)"; disarm; exit 1; fi
+    else fail not-loaded "note was not loaded with the auto prompt (hook missing?)"; fi
   fi
 }
 
@@ -495,6 +608,34 @@ cmd_stop() {
   local input key; input=$(cat)
   key=$(hook_slot "$input")
   [[ -n $key && -f "$STATE/$key.pending" ]] && touch "$STATE/$key.stopped"
+  exit 0
+}
+
+# SessionStart hook (matcher "compact"): in a looping slot, flag the compaction for the
+# round's next break and say so in the new context.
+cmd_compacted() {
+  local input key; input=$(cat)
+  key=$(loop_slot "$input")
+  [[ -n $key ]] || exit 0
+  LOGTAG=$key
+  touch "$STATE/$key.compacted"
+  log "hook: compacted"
+  command -v jq >/dev/null || exit 0
+  jq -n --arg ctx "コンテキストが要約されました（$STATE/$key.compacted）。handoff-loop の次の区切りで herdr-handoff:handoff-loop スキルを呼んで引き継いでください。" \
+    '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $ctx}}'
+}
+
+# StopFailure hook: the turn ended on an API error (rate limit, ...). In a looping slot,
+# record it and report it; nothing restarts the turn.
+cmd_stop_failure() {
+  local input key err; input=$(cat)
+  key=$(loop_slot "$input")
+  [[ -n $key ]] || exit 0
+  LOGTAG=$key
+  err=$(jq -r '.error // "unknown"' 2>/dev/null <<<"$input")
+  printf '%s\n' "$input" >"$STATE/$key.failure"
+  log "hook: turn stopped by an API error: $err"
+  report "${key#hc-}" "stopped:$err" "turn stopped by an API error: $err ($(jq -r '.error_details // .last_assistant_message // ""' 2>/dev/null <<<"$input"))"
   exit 0
 }
 
@@ -541,5 +682,7 @@ case "${1:-}" in
   run)   shift; cmd_run "$@" ;;
   session-start) shift; cmd_session_start "$@" ;;
   stop)  shift; cmd_stop "$@" ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  compacted) shift; cmd_compacted "$@" ;;
+  stop-failure) shift; cmd_stop_failure "$@" ;;
+  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
