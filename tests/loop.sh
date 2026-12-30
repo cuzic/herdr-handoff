@@ -30,6 +30,7 @@ esac
 H
 chmod +x "$W/hc"
 export PATH="$W:$PATH" HOME="$W" HERDR_HANDOFF_DIR="$W/h" HERDR_HANDOFF_SETTLE=0 \
+       HERDR_HANDOFF_TYPING_POLL=0.1 HERDR_HANDOFF_TYPING_IDLE=1 \
        HERDR_HANDOFF_NOTIFY="printf '%s\n' \"\$1\" >>'$F/notified'"
 git -C "$W/proj" init -q && git -C "$W/proj" -c user.name=t -c user.email=t@t commit -q --allow-empty -m 1
 fail=0; check() { [[ $2 == "$3" ]] || { echo "FAIL $1: got '$2' want '$3'"; fail=1; }; }
@@ -46,7 +47,7 @@ cycle() {
   printf 'auto\n%s\n120\nclaude-code\n%s\n' "$W/n.md" "$W/proj" >"$S/hc-t1.pending"
   touch "$S/hc-t1.stopped"
   ( cd "$W/proj" && "$BASH_UT" "$SCRIPT" run t1 auto "$W/n.md" ) & local d=$! i
-  for i in $(seq 1 100); do
+  for i in $(seq 1 300); do
     grep -qx /clear "$F/sent" 2>/dev/null && { touch "$S/hc-t1.loaded"; break; }
     kill -0 $d 2>/dev/null || break; sleep 0.1
   done
@@ -165,6 +166,28 @@ check "prompt left in the box: sent once" "$(grep -c 'がコンテキストに�
 : >"$F/noprompt"; cycle; rc=$?; rm "$F/noprompt"
 check "no input box: no /clear" "$rc$(has sent /clear)" 1
 check "no input box: label" "$(has labels handoff=failed:clear-input)" y
+
+# typist <log text> [turn]: once the driver logs <log text>, type 8 characters, then (with a
+# turn number) send them.
+typist() {
+  local n; n=$(wc -l <"$W/h/.hc-handoff.log")
+  until tail -n +$((n + 1)) "$W/h/.hc-handoff.log" | grep -qF "$1"; do sleep 0.05; done
+  for c in a b c d e f g h i j k l m n o p q r s t; do sleep 0.05; printf %s "$c" >>"$F/box"; done
+  [[ -z ${2:-} ]] || { : >"$F/box"; echo "$2" >"$F/turn"; }
+}
+# Someone typing: /clear waits until they stop, and what was typed is kept before it is wiped.
+: >"$F/box"; typist 'reply ended' & cycle; wait $!
+check "typing: waited" "$(grep -c 'someone is typing' "$W/h/.hc-handoff.log")" 1
+check "typing: /clear after" "$(has sent /clear)" y
+check "typing: draft kept" "$(has ../h/.cleared-input abcdefghijklmnopqrst)" y
+# They send it: that turn ends first, then /clear.
+: >"$F/box"; typist 'reply ended' 99 & cycle; wait $!
+check "sent by hand: waited for that turn" "$(grep -c 'a turn started while checking the input box' "$W/h/.hc-handoff.log")" 1
+check "sent by hand: /clear after" "$(has sent /clear)" y
+# A prompt sent by hand right after /clear: no auto prompt on top of it.
+: >"$F/box"; typist 'note loaded' 200 & cycle; wait $!
+check "prompt by hand after /clear: no auto prompt" "$(has sent 'がコンテキストに読み込まれていなければ')" ""
+check "prompt by hand after /clear: label" "$(has labels handoff=skipped:user-prompt)" y
 
 (( fail )) || echo PASS
 exit $fail

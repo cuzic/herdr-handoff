@@ -39,6 +39,7 @@
 #   HERDR_HANDOFF_NOTIFY       shell command run on a failure or a stopped loop; "$1" = the message
 #   HERDR_HANDOFF_VERIFY_TIMEOUT  seconds allowed for each verify, progress or wait_until run (1800)
 #   HERDR_HANDOFF_WAIT_INTERVAL   seconds between wait_until runs (60)
+#   HERDR_HANDOFF_TYPING_IDLE  seconds the input box must stay unchanged after someone typed (10)
 #   HERDR_HANDOFF_WAIT_MAX        seconds to wait for wait_until before stopping the loop (21600)
 #
 # Portability: must run with macOS's /bin/bash 3.2 and BSD userland. flock, setsid, timeout,
@@ -487,6 +488,10 @@ cmd_run() {
       case "$(status)" in idle|done) hcq keys "$T" esc >/dev/null; sleep 0.3 ;; esac
     fi
     prev=$(input_box)
+    # Whatever is about to be wiped may be someone's draft: keep a copy.
+    local p=${prev#❯}; p=${p#›}
+    [[ $p =~ [^[:space:]] ]] && { printf '%s [%s]\n%s\n' "$(date '+%F %T')" "$T" "$prev" >>"$DIR/.cleared-input"
+                                 log "input box text saved to $DIR/.cleared-input before emptying it"; }
     for n in 1 2 3 4 5 6; do
       [[ -n $prev ]] || return 1
       hcq keys "$T" "${CLEAR_KEYS[@]}" >/dev/null || return 1
@@ -496,6 +501,26 @@ cmd_run() {
       prev=$cur
     done
     return 1
+  }
+  # Someone typing changes the box between reads: wait until it has stayed unchanged for
+  # TYPING_IDLE seconds, so clear_input neither fails nor cuts them off mid-word. 1: a turn
+  # started meanwhile (they sent it).
+  quiet_input() {
+    local tn prev cur typing=0 tc
+    tn=$(turn); prev=$(input_box)
+    while :; do
+      sleep "${HERDR_HANDOFF_TYPING_POLL:-1}"
+      [[ $(turn) == "$tn" ]] || { log "a turn started while checking the input box"; return 1; }
+      cur=$(input_box)
+      if [[ $cur != "$prev" ]]; then
+        (( typing )) || log "someone is typing; waiting until the input box stays unchanged"
+        typing=1 tc=$(date +%s)
+      elif (( ! typing || $(date +%s) - tc >= ${HERDR_HANDOFF_TYPING_IDLE:-10} )); then
+        return 0
+      fi
+      prev=$cur
+      (( $(date +%s) < deadline )) || fail timeout "input box kept changing; abort (no /clear)"
+    done
   }
   # Only touch the slot while it still holds our note (a newer handoff replaces it).
   ours() { [[ $(sed -n 2p "$STATE/$key.pending" 2>/dev/null) == "$F" ]]; }
@@ -543,6 +568,7 @@ cmd_run() {
   local t0; t0=$(date +%s)
   local deadline=$(( t0 + ${HERDR_HANDOFF_MAX_WAIT:-14400} )) s i=0
   fresh() { (( $(date +%s) - t0 < 15 )); }
+  wait_reply() {
   while :; do
     (( $(date +%s) < deadline )) || fail timeout "timeout waiting for turn end; abort"
     if [[ -e "$STATE/$key.stopped" ]]; then
@@ -554,7 +580,7 @@ cmd_run() {
         sleep 0.2; s=$(status)
       done
       case "$s" in
-        working|idle|done) log "reply ended (Stop hook, status=$s)"; sleep 0.5; break ;;
+        working|idle|done) log "reply ended (Stop hook, status=$s)"; sleep 0.5; return ;;
         *) fail "status-$s" "status=$s; abort (no /clear)" ;;
       esac
     fi
@@ -563,12 +589,14 @@ cmd_run() {
       case "$s" in
         working) ;;
         blocked) fresh || fail blocked "status=$s; abort (no /clear)" ;;
-        idle|done) sleep 2; [[ $(status) == "$s" ]] && { log "reply ended (status=$s)"; break; } ;;
+        idle|done) sleep 2; [[ $(status) == "$s" ]] && { log "reply ended (status=$s)"; return; } ;;
         *) fail "status-$s" "status=$s; abort (no /clear)" ;;
       esac
     fi
     sleep 0.2
   done
+  }
+  wait_reply
 
   ours || { log "superseded by a newer handoff; stop"; exit 0; }
   if [[ ! -s "$F" ]] || ! grep -q '^[[:space:]]*# ' "$F"; then
@@ -660,6 +688,8 @@ cmd_run() {
     log "/clear is still in the input box; emptying it and sending /clear again"
     send_clear
   }
+  # A prompt sent by hand meanwhile is a new turn: let it end first.
+  until quiet_input; do wait_reply; recheck "a new turn"; done
   send_clear
 
   if (( lazy )); then
@@ -720,6 +750,11 @@ cmd_run() {
   prompt=${prompt//\{compacted\}/$STATE/$key.compacted}
   # Keep the arm on these failures: the next prompt typed by hand still loads the note.
   fail_keep() { log "$2"; report "$T" "failed:$1" "$2 ($F)"; exit 1; }
+  if ! quiet_input; then
+    log "a prompt was sent by hand after /clear; auto prompt not sent"
+    report "$T" skipped:user-prompt "a prompt was sent by hand after /clear; auto prompt not sent ($F)"
+    exit 0
+  fi
   clear_input || fail_keep clear-input "input box could not be emptied; auto prompt not sent"
   local t0 tries=0 out head; t0=$(turn)
   new_turn() { local n; n=$(turn); [[ $n =~ ^[0-9]+$ && $t0 =~ ^[0-9]+$ ]] && (( n > t0 )); }
@@ -850,5 +885,5 @@ case "${1:-}" in
   resume) shift; cmd_resume "$@" ;;
   compacted) shift; cmd_compacted "$@" ;;
   stop-failure) shift; cmd_stop_failure "$@" ;;
-  *) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
