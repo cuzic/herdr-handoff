@@ -175,6 +175,7 @@ sent, note not loaded) is logged, labels the terminal `handoff=failed:<reason>` 
 | `HERDR_HANDOFF_VERIFY_TIMEOUT` | `1800` | seconds for each run of a loop note's `verify`, `progress` or `wait_until` |
 | `HERDR_HANDOFF_WAIT_INTERVAL` | `60` | seconds between `wait_until` runs |
 | `HERDR_HANDOFF_WAIT_MAX` | `21600` | seconds to wait for `wait_until` before stopping the loop |
+| `HERDR_HANDOFF_TYPING_IDLE` | `10` | seconds the input box must stay unchanged after someone typed in it |
 
 An armed reload expires after 2 hours (24 hours for load mode in Codex / Muse Code), and is
 consumed by the first session start after `/clear`.
@@ -201,6 +202,11 @@ Text left in the input box (typed, pasted, or a paste cut short) would be sent t
 with `/clear`, which then does not run: the agent gets `garbage/clear` as a prompt. So before
 `/clear` and before the auto prompt the driver empties the box and checks it:
 
+0. someone typing: the box is read twice, 1 second apart. If it changed, the driver waits
+   until it has stayed unchanged for `HERDR_HANDOFF_TYPING_IDLE` seconds. If they send it
+   (a new turn starts), the driver waits for that turn to end before `/clear`; after `/clear`
+   it sends no auto prompt (`handoff=skipped:user-prompt`). Text about to be wiped is copied
+   to `~/handoffs/.cleared-input` first;
 1. one `esc` (closes a slash-command menu; skipped while the agent is working, where it would
    interrupt a turn), then rounds of `ctrl+u ctrl+k backspace delete` ×8;
 2. the box is the screen (`hc read`) from the last line starting with `❯` (Claude Code, Muse
