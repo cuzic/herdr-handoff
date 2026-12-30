@@ -637,7 +637,7 @@ cmd_run() {
       loopcmd "$vcmd"; vrc=$?
       (( vrc == 0 )) && { rm -f "$vout"; halt done "verify passed: $vcmd"; }
       log "verify: exit $vrc"
-      vnote+=$(printf '\n\n前のラウンドの終わりにドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
+      vnote+=$(printf '\n\nこのラウンドの前にドライバーが verify（%s）を実行しました: exit %s（124 は時間切れ）。出力の末尾:\n```\n%s\n```' \
               "$vcmd" "$vrc" "$(tail -n 40 "$vout")")
       recheck verify
     fi
