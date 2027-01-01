@@ -1,6 +1,6 @@
 # herdr-handoff
 
-Three skills for the "write a handoff note → `/clear` → continue from that note" cycle,
+Four skills for the "write a handoff note → `/clear` → continue from that note" cycle,
 for [Claude Code](https://code.claude.com), [Codex](https://github.com/openai/codex) and
 Muse Code running inside a [herdr-core](https://herdr.dev/core/) (`hc`) terminal. One
 plugin serves all three: Codex and Muse Code load Claude-format plugins (skills and hooks).
@@ -10,6 +10,7 @@ plugin serves all three: Codex and Muse Code load Claude-format plugins (skills 
 | `/handoff` | the note is loaded into the new conversation, which then **waits for you** |
 | `/handoff-auto` | the note is loaded, and Claude **picks the best goal from it and runs autonomously** |
 | `/handoff-loop` | like `/handoff-auto`, round after round, until the driver stops the loop (Claude Code) |
+| `/handoff-plan` | before a loop: finds the choices that are hard to undo, asks you about them in one batch (with a recommended option each), then starts `/handoff-loop` at round 1 with the decisions in the note (Claude Code) |
 
 ```text
 /handoff | /handoff-auto
